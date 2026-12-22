@@ -194,11 +194,11 @@ minimum_abs_rank_ic = 0.02
 external_pool_capacity = 30
 
 [graph.quality]
-normalization_version = "graph-quality-normalization/2.0"
+normalization_version = "graph-quality-normalization/3.0"
 
 [graph.quality.rank_ic]
 lower = 0.0
-upper = 0.05
+upper = 0.08
 
 [graph.quality.rank_ic_std]
 lower = 0.05
@@ -206,7 +206,7 @@ upper = 0.09
 
 [graph.quality.top20_return]
 lower = 0.0
-upper = 0.0008
+upper = 0.0012
 
 [graph.fertility]
 top_q = 3

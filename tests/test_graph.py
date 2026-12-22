@@ -8,10 +8,21 @@ from pathlib import Path
 import pytest
 
 from cosmosalpha.agents import AcceptanceDecision, EvaluationResult
-from cosmosalpha.core import ExperimentConfig, ObjectRef, ReturnsConfig
+from cosmosalpha.core import (
+    ExperimentConfig,
+    ObjectRef,
+    ReturnsConfig,
+    from_json_value,
+    load_experiment_config,
+)
 from cosmosalpha.data.providers import FixedSampleMarketDataProvider
 from cosmosalpha.evaluation import ForwardReturnResult, evaluation_protocol_for_returns
-from cosmosalpha.pipeline.graph import GraphResult
+from cosmosalpha.pipeline.graph import (
+    GraphConfig,
+    GraphResult,
+    QualityPoint,
+    normalize_quality_point,
+)
 from cosmosalpha.pipeline.runtime import (
     FormalRuntimeError,
     RuntimeDependencies,
@@ -20,6 +31,32 @@ from cosmosalpha.pipeline.runtime import (
 from cosmosalpha.pipeline.smoke import run_fixed_replay_smoke_loop
 from cosmosalpha.storage import LocalArtifactRepository, LocalExperimentRepository
 from tests.fixtures import graph_runtime_config, mock_config
+
+
+def test_graph_quality_normalization_uses_versioned_anchors() -> None:
+    public_graph = load_experiment_config().graph
+    assert public_graph is not None
+    quality = from_json_value(public_graph, GraphConfig).quality
+    assert quality.normalization_version == "graph-quality-normalization/3.0"
+
+    prior_upper = QualityPoint("prior-upper", (0.05, -0.07, 0.0008))
+    current_upper = QualityPoint("current-upper", (0.08, -0.07, 0.0012))
+    assert normalize_quality_point(prior_upper, quality) == pytest.approx(
+        (0.625, 0.5, 2 / 3)
+    )
+    assert normalize_quality_point(current_upper, quality) == pytest.approx(
+        (1.0, 0.5, 1.0)
+    )
+
+    legacy = replace(
+        quality,
+        normalization_version="graph-quality-normalization/2.0",
+        rank_ic=replace(quality.rank_ic, upper=0.05),
+        top20_return=replace(quality.top20_return, upper=0.0008),
+    )
+    assert normalize_quality_point(prior_upper, legacy) == pytest.approx(
+        (1.0, 0.5, 1.0)
+    )
 
 
 @pytest.mark.parametrize("use_close", (False, True))

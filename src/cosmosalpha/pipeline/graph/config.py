@@ -9,7 +9,11 @@ from dataclasses import dataclass
 from cosmosalpha.core import CoreValidationError
 
 GRAPH_CONFIG_SCHEMA_VERSION = "graph-config/2.0"
-GRAPH_QUALITY_NORMALIZATION_VERSION = "graph-quality-normalization/2.0"
+GRAPH_QUALITY_NORMALIZATION_VERSION = "graph-quality-normalization/3.0"
+_QUALITY_UPPER_ANCHORS = {
+    "graph-quality-normalization/2.0": (0.05, 0.0008),
+    GRAPH_QUALITY_NORMALIZATION_VERSION: (0.08, 0.0012),
+}
 _SCHEMA_VERSION_PATTERN = re.compile(
     r"^[a-z][a-z0-9-]*/(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$"
 )
@@ -174,23 +178,25 @@ class GraphQualityConfig:
             self.normalization_version,
             "graph.quality.normalization_version",
         )
-        if self.normalization_version != GRAPH_QUALITY_NORMALIZATION_VERSION:
+        upper_anchors = _QUALITY_UPPER_ANCHORS.get(self.normalization_version)
+        if upper_anchors is None:
             raise CoreValidationError("invalid graph.quality.normalization_version")
-        for field_name in ("rank_ic", "rank_ic_std", "top20_return"):
-            if not isinstance(getattr(self, field_name), GraphNormalizationAnchor):
-                raise CoreValidationError(
-                    f"graph.quality.{field_name} must be GraphNormalizationAnchor"
-                )
+        rank_ic_upper, top20_return_upper = upper_anchors
         expected_anchors = {
-            "rank_ic": (0.0, 0.05),
+            "rank_ic": (0.0, rank_ic_upper),
             "rank_ic_std": (0.05, 0.09),
-            "top20_return": (0.0, 8e-4),
+            "top20_return": (0.0, top20_return_upper),
         }
         for field_name, (lower, upper) in expected_anchors.items():
             anchor = getattr(self, field_name)
+            if not isinstance(anchor, GraphNormalizationAnchor):
+                raise CoreValidationError(
+                    f"graph.quality.{field_name} must be GraphNormalizationAnchor"
+                )
             if anchor.lower != lower or anchor.upper != upper:
                 raise CoreValidationError(
-                    f"graph.quality.{field_name} must use the frozen v2 anchors"
+                    f"graph.quality.{field_name} must use the anchors for "
+                    f"{self.normalization_version}"
                 )
 
 

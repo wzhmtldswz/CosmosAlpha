@@ -21,6 +21,7 @@ from cosmosalpha.core import (
 from cosmosalpha.factors import CalculationFrame
 from cosmosalpha.modeling import LightGBMIntegrationConfig, ModelFactorInput
 from cosmosalpha.pipeline.graph import (
+    GRAPH_QUALITY_NORMALIZATION_VERSION,
     GraphAverageDistanceConfig,
     GraphConfig,
     GraphFertilityConfig,
@@ -255,10 +256,10 @@ def graph_config() -> GraphConfig:
         correlation=GraphNeighborhoodConfig(0.2, 10),
         average_distance=GraphAverageDistanceConfig(2, 0.02, 30),
         quality=GraphQualityConfig(
-            "graph-quality-normalization/2.0",
-            GraphNormalizationAnchor(0.0, 0.05),
+            GRAPH_QUALITY_NORMALIZATION_VERSION,
+            GraphNormalizationAnchor(0.0, 0.08),
             GraphNormalizationAnchor(0.05, 0.09),
-            GraphNormalizationAnchor(0.0, 8e-4),
+            GraphNormalizationAnchor(0.0, 0.0012),
         ),
         fertility=GraphFertilityConfig(3, True),
         flow=GraphFlowConfig(

@@ -82,18 +82,17 @@ the reference set. A component with no usable reference neighbors contributes 0.
 Absolute RankIC, RankIC standard deviation, and Top20 return are clipped and
 normalized using fixed anchors, then averaged into SelfQuality. Lower RankIC
 standard deviation yields higher quality, reversing the direction used for
-returns and absolute RankIC. All fields below are fixed by the current v2
-protocol; the anchors cannot be changed through configuration.
+returns and absolute RankIC. The default configuration uses the anchors below.
 
 | Setting | Fixed value | Meaning |
 |---|---|---|
-| `graph.quality.normalization_version` | `graph-quality-normalization/2.0` | Normalization protocol identifier. |
+| `graph.quality.normalization_version` | `graph-quality-normalization/3.0` | Normalization protocol identifier. |
 | `graph.quality.rank_ic.lower` | `0.0` | Lower anchor for the RankIC quality component. |
-| `graph.quality.rank_ic.upper` | `0.05` | Upper anchor for the RankIC quality component. |
+| `graph.quality.rank_ic.upper` | `0.08` | Upper anchor for the RankIC quality component. |
 | `graph.quality.rank_ic_std.lower` | `0.05` | Better-end anchor for RankIC standard deviation. |
 | `graph.quality.rank_ic_std.upper` | `0.09` | Worse-end anchor for RankIC standard deviation. |
 | `graph.quality.top20_return.lower` | `0.0` | Lower anchor for the Top20 return component. |
-| `graph.quality.top20_return.upper` | `0.0008` | Upper anchor for Top20 return, expressed as a decimal: `0.0008` equals `0.08%`. |
+| `graph.quality.top20_return.upper` | `0.0012` | Upper anchor for Top20 return, equal to `0.12%`. |
 
 Technical admission to the Graph differs from factor-library `accepted` status.
 A `rejected` factor with complete metrics and sufficient coverage may still
