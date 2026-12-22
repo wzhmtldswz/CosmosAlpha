@@ -35,12 +35,14 @@ from cosmosalpha.evaluation.evaluator import (
     GraphNodeEligibilityGate,
     MetricRequirement,
     ReferenceFactorValuesProvider,
+    evaluation_protocol_for_returns,
     factor_orientation,
 )
 from cosmosalpha.evaluation.preprocessing import (
     FORWARD_RETURN_VERSION,
     GPLEARN_NEUTRALIZED_PROTOCOL_ID,
     GPLEARN_NEUTRALIZED_PROTOCOL_VERSION,
+    MIN_OPEN_PRICE,
     EvaluationInputCache,
     EvaluationInputs,
     ForwardReturnCalculator,
@@ -50,6 +52,8 @@ from cosmosalpha.evaluation.preprocessing import (
     PreprocessingError,
     PreprocessingTiming,
     ReturnCalculationError,
+    forward_open_returns,
+    forward_session_returns,
     preprocess_feature_values,
 )
 
@@ -71,6 +75,7 @@ __all__ = [
     "GraphNodeEligibilityGate",
     "GPLEARN_NEUTRALIZED_PROTOCOL_ID",
     "GPLEARN_NEUTRALIZED_PROTOCOL_VERSION",
+    "MIN_OPEN_PRICE",
     "ForwardReturnCalculator",
     "ForwardReturnResult",
     "ForwardReturnTiming",
@@ -81,7 +86,10 @@ __all__ = [
     "preprocess_feature_values",
     "ReturnCalculationError",
     "ReferenceFactorValuesProvider",
+    "evaluation_protocol_for_returns",
     "factor_orientation",
+    "forward_open_returns",
+    "forward_session_returns",
     "CORRELATION_FACTOR_REF_SCHEMA_VERSION",
     "CORRELATION_MATRIX_MEDIA_TYPE",
     "CORRELATION_PROTOCOL_SCHEMA_VERSION",

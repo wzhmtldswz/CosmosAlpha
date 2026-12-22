@@ -26,6 +26,7 @@ from cosmosalpha.data import (
     empty_quality_report,
 )
 from cosmosalpha.evaluation import (
+    FORWARD_RETURN_VERSION,
     AcceptancePolicy,
     FactorEvaluator,
     GplearnNeutralizedPreprocessor,
@@ -487,6 +488,7 @@ def _config_snapshot_ref(artifacts: LocalArtifactRepository) -> ArtifactRef:
     return artifacts.put_bytes(
         to_json(
             {
+                "forward_return_version": FORWARD_RETURN_VERSION,
                 "purpose": "fixed replay smoke loop",
                 "schema_version": "config-snapshot/1.0",
             }

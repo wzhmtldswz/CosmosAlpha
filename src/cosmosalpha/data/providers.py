@@ -529,7 +529,7 @@ def _put_records(
 
 def _fixed_market_records(instruments: tuple[str, ...]) -> tuple[SampleRow, ...]:
     rows: list[SampleRow] = []
-    dates = ("2020-01-01", "2020-01-02", "2020-01-03", "2020-01-04")
+    dates = ("2020-01-01", "2020-01-02", "2020-01-03", "2020-01-04", "2020-01-06")
     for date_offset, current_date in enumerate(dates):
         for inst_offset, instrument in enumerate(instruments):
             base = 10.0 + date_offset * 0.35 + inst_offset * 0.7

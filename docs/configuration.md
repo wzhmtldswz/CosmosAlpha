@@ -73,9 +73,9 @@ example values. For configurable model-side preprocessing, see
 
 | Setting | Example value | Current meaning |
 |---|---|---|
-| `returns.single_factor` | `close_t1_over_close_t` | Declaration: return from the current close to the next available close. |
-| `returns.suspension_compression` | `clip_10_percent` | Declaration: clip returns across gaps in market data to ±10%. This clipping does not apply to adjacent valid dates. |
-| `returns.horizon_days` | `1` | Declaration: daily forward-label convention. Changing it to another positive integer does not change the calculation horizon. |
+| `returns.single_factor` | `open_t2_over_open_t1` | Default return from the next open to the following open. Choose `close_t1_over_close_t` for the signal day's close to the next close. |
+| `returns.suspension_compression` | `none` | For close returns, `clip_10_percent` uses the next available close and clips returns across missing quotes to ±10%. |
+| `returns.horizon_days` | `1` | Hold for one trading session between entry and exit. |
 | `preprocessing.protocol` | `gplearn_neutralized_v1` | Declaration: eligible-sample handling, MAD clipping, industry and style neutralization, and cross-sectional standardization. |
 | `preprocessing.missing_policy` | `field_specific` | Declaration: missing values are handled by field and operator; this does not mean global zero-filling. |
 | `preprocessing.rolling_min_fraction` | `0.6666666667` | Declaration: built-in rolling calculations require approximately two-thirds valid observations. This field does not dynamically change that convention. |
@@ -109,6 +109,9 @@ example values. For configurable model-side preprocessing, see
 | `evaluation.acceptance_use_absolute_value` | `true` | Tunable: compare the absolute value of the main metric, allowing sufficiently strong negative correlations to pass. |
 | `evaluation.min_daily_effective_stock_ratio` | `0.8` | Tunable: minimum ratio of valid samples to eligible stocks on each date, a float in `[0,1]`. |
 | `evaluation.min_effective_date_ratio` | `0.8` | Tunable: minimum fraction of evaluation dates that are valid, a float in `[0,1]`. Graph technical admission and correlation coverage checks also use this value. |
+
+Open-price evaluation reports `close_rank_ic_mean` on the primary sample with
+valid close-to-close returns. Graph uses the primary metrics.
 
 `accepted` and `rejected` are factor-library acceptance states. Graph node
 usability has separate technical requirements, so a `rejected` factor may still

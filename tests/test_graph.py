@@ -8,17 +8,30 @@ from pathlib import Path
 import pytest
 
 from cosmosalpha.agents import AcceptanceDecision, EvaluationResult
-from cosmosalpha.core import ExperimentConfig
+from cosmosalpha.core import ExperimentConfig, ObjectRef, ReturnsConfig
 from cosmosalpha.data.providers import FixedSampleMarketDataProvider
+from cosmosalpha.evaluation import ForwardReturnResult, evaluation_protocol_for_returns
 from cosmosalpha.pipeline.graph import GraphResult
-from cosmosalpha.pipeline.runtime import RuntimeDependencies, run_formal_runtime
+from cosmosalpha.pipeline.runtime import (
+    FormalRuntimeError,
+    RuntimeDependencies,
+    run_formal_runtime,
+)
 from cosmosalpha.pipeline.smoke import run_fixed_replay_smoke_loop
 from cosmosalpha.storage import LocalArtifactRepository, LocalExperimentRepository
 from tests.fixtures import graph_runtime_config, mock_config
 
 
-def test_graph_cold_start_duplicate_budget_and_resume(tmp_path: Path) -> None:
+@pytest.mark.parametrize("use_close", (False, True))
+def test_graph_cold_start_duplicate_budget_and_resume(
+    tmp_path: Path, use_close: bool
+) -> None:
     config = graph_runtime_config(tmp_path)
+    if use_close:
+        config = replace(
+            config,
+            returns=ReturnsConfig("close_t1_over_close_t", "clip_10_percent", 1),
+        )
     result = run_formal_runtime(config, run_id="graph", resume=False)
     assert result.architecture_name == "graph"
     assert result.graph_result_ref is not None
@@ -28,19 +41,55 @@ def test_graph_cold_start_duplicate_budget_and_resume(tmp_path: Path) -> None:
     assert graph.attempts_used == 1
     assert result.factor_library_entry_refs == ()
     assert Path(result.factor_library_csv_path).is_file()
+    (return_id,) = objects.list_object_ids("forward_return_result")
+    forward_returns = objects.get_object(
+        ObjectRef("forward_return_result", return_id, "forward-return-result/1.0"),
+        ForwardReturnResult,
+    )
+    assert forward_returns.return_definition == config.returns.single_factor
+    (node,) = graph.graph.nodes.values()
+    assert node.evaluation_protocol_id == evaluation_protocol_for_returns(
+        config.returns
+    )
+    assert f"/{config.returns.single_factor}" in node.evaluation_protocol_id
+    evaluation = objects.get_object(node.evaluation_result_ref, EvaluationResult)
+    metrics = {metric.name: metric for metric in evaluation.metrics}
+    if use_close:
+        assert "close_rank_ic_mean" not in metrics
+    else:
+        assert (
+            0
+            < metrics["close_rank_ic_mean"].sample_count
+            <= metrics["rank_ic_mean"].sample_count
+        )
+        assert (
+            "close_rank_ic_mean"
+            in Path(result.factor_library_csv_path).read_text().splitlines()[0]
+        )
     resumed = run_formal_runtime(config, run_id="graph", resume=True)
     assert resumed.resumed
     assert resumed.graph_result_ref == result.graph_result_ref
     assert resumed.experiment_record_refs == result.experiment_record_refs
 
 
+def test_incompatible_resume_preserves_config_snapshot(tmp_path: Path) -> None:
+    config = graph_runtime_config(tmp_path)
+    run_formal_runtime(config, run_id="graph", resume=False)
+    objects = LocalExperimentRepository(tmp_path / "graph")
+    snapshots = objects.list_object_ids("config_snapshot")
+    alternate = replace(config, returns=ReturnsConfig("close_t1_over_close_t"))
+    with pytest.raises(FormalRuntimeError, match="RUN_INPUT_MISMATCH"):
+        run_formal_runtime(alternate, run_id="graph", resume=True)
+    assert len(snapshots) == 1
+    assert objects.list_object_ids("config_snapshot") == snapshots
+
+
 def test_zero_rank_ic_is_rejected_at_the_production_threshold(tmp_path: Path) -> None:
-    # Eight names leave only two residual degrees of freedom after removing
-    # industry and four exposures; LAPACK rounding can then reorder near-tied
-    # residuals. A larger fixed cross-section keeps the zero mean RankIC stable.
+    # This cross-section gives zero RankIC with distinct residual ranks under
+    # the next-open return convention.
     instruments = tuple(
-        [f"sh{600000 + index:06d}" for index in range(12)]
-        + [f"sz{index + 1:06d}" for index in range(12)]
+        [f"sh{600000 + index:06d}" for index in range(19)]
+        + [f"sz{index + 1:06d}" for index in range(9)]
     )
 
     def provider_factory(

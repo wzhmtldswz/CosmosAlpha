@@ -18,7 +18,8 @@ from cosmosalpha.agents import (
     FactorPreprocessingResult,
     MetricValue,
 )
-from cosmosalpha.core import ArtifactRef, ObjectRef, WarningInfo
+from cosmosalpha.core import ArtifactRef, ObjectRef, ReturnsConfig, WarningInfo
+from cosmosalpha.core.config import CLOSE_RETURN_DEFINITION
 from cosmosalpha.data import DataSnapshot
 from cosmosalpha.evaluation._statistics import (
     mean_daily_cross_sectional_pearson,
@@ -36,16 +37,28 @@ from cosmosalpha.evaluation.preprocessing import (
 )
 
 EVALUATION_PROTOCOL_ID = "single_factor_ic_v2"
-EVALUATOR_VERSION = "factor-evaluator/2.3"
+EVALUATOR_VERSION = "factor-evaluator/2.5"
 ACCEPTANCE_POLICY_ID = "deterministic_multi_metric_v1"
 ACCEPTANCE_POLICY_VERSION = "2.1.0"
 DEFAULT_ACCEPTANCE_METRIC = "rank_ic_mean"
 DEFAULT_ACCEPTANCE_THRESHOLD = 0.02
 _REFERENCE_FACTOR_LOAD_WORKERS = 8
 
+
+def evaluation_protocol_for_returns(config: ReturnsConfig) -> str:
+    """Identify the return convention used for evaluator and Graph compatibility."""
+    if config.single_factor == CLOSE_RETURN_DEFINITION:
+        return (
+            f"{EVALUATION_PROTOCOL_ID}/{config.single_factor}/"
+            f"{config.suspension_compression}"
+        )
+    return f"{EVALUATION_PROTOCOL_ID}/{config.single_factor}"
+
+
 METRIC_DESCRIPTIONS = {
     "ic_mean": "Mean daily Pearson correlation between factor values and forward returns.",
     "rank_ic_mean": "Mean daily rank correlation between factor values and forward returns.",
+    "close_rank_ic_mean": "Mean daily RankIC using one-session close returns on the open evaluation sample with valid close labels.",
     "ic_ir": "Mean daily IC divided by its sample standard deviation.",
     "rank_ic_ir": "Mean daily RankIC divided by its sample standard deviation.",
     "rank_ic_positive_rate": "Fraction of evaluated dates with positive RankIC.",
@@ -202,6 +215,7 @@ class FactorEvaluator:
         oos_segment_count: int = 2,
         reference_factor_values_provider: ReferenceFactorValuesProvider | None = None,
         input_cache: EvaluationInputCache | None = None,
+        return_config: ReturnsConfig | None = None,
     ) -> None:
         """Create a deterministic factor evaluator.
 
@@ -215,6 +229,7 @@ class FactorEvaluator:
             reference_factor_values_provider: Optional accepted-factor source used for
                 same-snapshot correlation metrics.
             input_cache: Optional run-local cache shared with factor preprocessing.
+            return_config: Return convention for the evaluated labels.
         """
         if type(min_cross_section_samples) is not int or min_cross_section_samples < 2:
             raise FactorEvaluationError("min_cross_section_samples must be >= 2")
@@ -234,6 +249,9 @@ class FactorEvaluator:
         self._oos_segment_count = oos_segment_count
         self._reference_provider = reference_factor_values_provider
         self._input_cache = input_cache or EvaluationInputCache()
+        self._evaluation_protocol_id = evaluation_protocol_for_returns(
+            return_config if return_config is not None else ReturnsConfig()
+        )
         self._last_timing = EvaluationTiming(0.0, 0.0, 0.0, 0.0)
 
     @property
@@ -331,8 +349,10 @@ class FactorEvaluator:
 
         daily_ic: list[float] = []
         daily_rank_ic: list[float] = []
+        daily_close_rank_ic: list[float] = []
         daily_top20_indices: list[np.ndarray] = []
         effective_sample_count = 0
+        close_sample_count = 0
         degenerate_dates = 0
         for indices in evaluation_groups:
             factor_day = factor_values[indices]
@@ -366,6 +386,21 @@ class FactorEvaluator:
                 continue
             daily_ic.append(ic_value)
             daily_rank_ic.append(rank_ic_value)
+            if inputs.close_forward_returns is not None:
+                close_day = inputs.close_forward_returns[indices][keep]
+                close_keep = np.isfinite(close_day)
+                close_count = int(np.count_nonzero(close_keep))
+                if (
+                    close_count >= self._min_samples
+                    and close_count / eligible_count >= self._min_daily_ratio
+                ):
+                    close_rank_ic = _safe_pearson(
+                        _average_ranks(factor_valid[close_keep]),
+                        _average_ranks(close_day[close_keep]),
+                    )
+                    if math.isfinite(close_rank_ic):
+                        daily_close_rank_ic.append(close_rank_ic)
+                        close_sample_count += close_count
             start = 0 if indices.start is None else indices.start
             daily_top20_indices.append(np.flatnonzero(keep) + start)
             effective_sample_count += int(factor_valid.size)
@@ -414,6 +449,30 @@ class FactorEvaluator:
         )
         reference_correlation_seconds = perf_counter() - phase_started_at
         orientation = factor_orientation(float(np.mean(np.asarray(daily_rank_ic))))
+        metrics = _build_metrics(
+            daily_ic,
+            daily_rank_ic,
+            effective_sample_count,
+            coverage=float(coverage),
+            oos_segment_count=self._oos_segment_count,
+            max_abs_daily_correlation=max_abs_daily_correlation,
+            correlation_date_count=correlation_date_count,
+            orientation=orientation,
+            daily_top20_indices=daily_top20_indices,
+            factor_values=factor_values,
+            forward_returns=forward_returns,
+            instruments=inputs.instruments,
+        )
+        if daily_close_rank_ic:
+            metrics += (
+                MetricValue(
+                    name="close_rank_ic_mean",
+                    value=float(np.mean(daily_close_rank_ic)),
+                    direction="higher_is_better",
+                    sample_count=close_sample_count,
+                    calculation_version=EVALUATOR_VERSION,
+                ),
+            )
         result = EvaluationResult(
             factor_id=preprocessing_result.factor_id,
             data_snapshot_id=data_snapshot.snapshot_id,
@@ -421,23 +480,10 @@ class FactorEvaluator:
             evaluated_factor_values_ref=preprocessing_result.evaluated_factor_values_ref,
             factor_preprocessing_result_ref=preprocessing_result_ref,
             forward_return_ref=preprocessing_result.forward_return_ref,
-            evaluation_protocol_id=EVALUATION_PROTOCOL_ID,
+            evaluation_protocol_id=self._evaluation_protocol_id,
             preprocessing_protocol_id=preprocessing_result.preprocessing_protocol_id,
             neutralization_applied=preprocessing_result.neutralization_applied,
-            metrics=_build_metrics(
-                daily_ic,
-                daily_rank_ic,
-                effective_sample_count,
-                coverage=float(coverage),
-                oos_segment_count=self._oos_segment_count,
-                max_abs_daily_correlation=max_abs_daily_correlation,
-                correlation_date_count=correlation_date_count,
-                orientation=orientation,
-                daily_top20_indices=daily_top20_indices,
-                factor_values=factor_values,
-                forward_returns=forward_returns,
-                instruments=inputs.instruments,
-            ),
+            metrics=metrics,
             effective_date_count=len(daily_ic),
             effective_sample_count=effective_sample_count,
             coverage=float(coverage),

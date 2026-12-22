@@ -893,7 +893,7 @@ class CosmosAlphaLoop:
                     step_id="forward_return",
                     input_object_refs=(data_snapshot_ref,),
                     input_artifact_refs=(config_snapshot_ref,),
-                    component=ComponentRef("forward-return-calculator", "1.0"),
+                    component=ComponentRef("forward-return-calculator", "2.1"),
                     operation=lambda: self._persist_forward_return(data_snapshot),
                     load=lambda attempt: self._objects.get_object(
                         _only_object_ref(attempt), ForwardReturnResult
@@ -1241,7 +1241,7 @@ class CosmosAlphaLoop:
         result = self._forward_return_calculator.calculate(data_snapshot)
         ref = self._objects.put_object(
             FORWARD_RETURN_RESULT_OBJECT_TYPE,
-            _forward_return_result_id(data_snapshot),
+            _content_scoped_id("forward-return", result),
             result,
         )
         return result, (ref,), ()
@@ -1904,7 +1904,7 @@ class CosmosAlphaLoop:
         )
         forward_ref = ObjectRef(
             FORWARD_RETURN_RESULT_OBJECT_TYPE,
-            _forward_return_result_id(data_snapshot),
+            _content_scoped_id("forward-return", forward_return_result),
             forward_return_result.schema_version,
         )
         preprocessing_result = self._execute_candidate_step(
@@ -1914,7 +1914,7 @@ class CosmosAlphaLoop:
             failure_stage="preprocessing",
             input_object_refs=(calculation_result_ref, forward_ref, data_snapshot_ref),
             input_artifact_refs=(config_snapshot_ref,),
-            component=ComponentRef("factor-preprocessor", "1.0"),
+            component=ComponentRef("factor-preprocessor", "2.0"),
             operation=lambda: self._persist_preprocessing(
                 calculation_result, forward_return_result, data_snapshot
             ),
@@ -1935,7 +1935,7 @@ class CosmosAlphaLoop:
             failure_stage="evaluation",
             input_object_refs=(preprocessing_result_ref, data_snapshot_ref),
             input_artifact_refs=(config_snapshot_ref,),
-            component=ComponentRef("factor-evaluator", "1.0"),
+            component=ComponentRef("factor-evaluator", "2.5"),
             operation=lambda: self._persist_evaluation(
                 preprocessing_result, preprocessing_result_ref, data_snapshot
             ),
@@ -2544,13 +2544,6 @@ def _proposal_scoped_id(prefix: str, proposal_id: str) -> str:
 def _content_scoped_id(prefix: str, value: object) -> str:
     """Scope storage identity to the complete immutable object content."""
     return f"{prefix}-{stable_sha256(value)[:24]}"
-
-
-def _forward_return_result_id(data_snapshot: DataSnapshot) -> str:
-    return (
-        "forward-return-"
-        + stable_sha256({"data_snapshot_id": data_snapshot.snapshot_id})[:24]
-    )
 
 
 def _experiment_id(run_id: str, cycle_id: str, hypothesis_ref: ObjectRef) -> str:

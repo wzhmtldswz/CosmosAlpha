@@ -11,22 +11,27 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
+from cosmosalpha import __version__
 from cosmosalpha.core import (
     CoreValidationError,
     ExperimentConfig,
     QlibSourceConfig,
+    SerializationError,
+    from_json,
     to_json,
 )
 from cosmosalpha.data.qlib_industry import inspect_industry_provider
 from cosmosalpha.data.qlib_mask import read_mask_new_stock_min_age_years
+from cosmosalpha.evaluation import FORWARD_RETURN_VERSION
 from cosmosalpha.factors import QlibCompilationError, QlibExpressionCompiler
 from cosmosalpha.llm import (
     PromptError,
     PromptTemplateRegistry,
     resolve_prompt_manifest,
 )
-from cosmosalpha.storage import RunStorageLayout
+from cosmosalpha.storage import RunStorageLayout, WorkflowRun
 
+WORKFLOW_CODE_VERSION = f"{__version__}+{FORWARD_RETURN_VERSION}"
 _RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _SUPPORTED_DATA_PROVIDERS = {"mock", "qlib"}
 _SUPPORTED_LLM_PROVIDERS = {"mock", "openai", "openai-compatible"}
@@ -131,7 +136,14 @@ def run_preflight(
     _check_versions(config, issues, checks)
     _check_prompts(config, issues, checks)
     _check_operator_backend(config, issues, checks)
-    _check_storage(config, issues, checks, run_id=run_id, resume=resume)
+    _check_storage(
+        config,
+        issues,
+        checks,
+        run_id=run_id,
+        resume=resume,
+        config_snapshot_id=config_snapshot_id,
+    )
     _check_llm(config, issues, checks)
     _check_qlib(config, issues, checks)
     return PreflightReport(
@@ -214,6 +226,12 @@ def _check_versions(
         )
     else:
         checks.append("evaluation_protocol")
+    try:
+        config.returns.validate_for_calculation()
+    except CoreValidationError as error:
+        issues.append(PreflightIssue("RETURN_CONVENTION_UNSUPPORTED", str(error)))
+    else:
+        checks.append("forward_return_convention")
 
 
 def _check_prompts(
@@ -262,6 +280,7 @@ def _check_storage(
     *,
     run_id: str,
     resume: bool,
+    config_snapshot_id: str,
 ) -> None:
     storage_root = Path(config.storage.root).expanduser()
     existing_parent = _nearest_existing_parent(storage_root)
@@ -279,27 +298,36 @@ def _check_storage(
                 f"storage parent is not writable: {existing_parent}",
             )
         )
-    if resume:
-        if _RUN_ID_PATTERN.fullmatch(run_id) is None:
-            issues.append(
-                PreflightIssue(
-                    "RESUME_STATE_MISSING",
-                    "workflow database cannot be resolved for an invalid run_id",
-                )
+    if _RUN_ID_PATTERN.fullmatch(run_id) is not None:
+        layout = RunStorageLayout.resolve(storage_root, run_id)
+        if resume or layout.workflow_db_path.is_file():
+            _check_run_state(
+                layout.workflow_db_path,
+                run_id,
+                issues,
+                config_snapshot_id=config_snapshot_id,
+                resume=resume,
             )
-        else:
-            layout = RunStorageLayout.resolve(storage_root, run_id)
-            _check_resume_state(layout.workflow_db_path, run_id, issues)
+    elif resume:
+        issues.append(
+            PreflightIssue(
+                "RESUME_STATE_MISSING",
+                "workflow database cannot be resolved for an invalid run_id",
+            )
+        )
     if not any(issue.code.startswith("STORAGE_") for issue in issues):
         checks.append("storage_paths")
 
 
-def _check_resume_state(
+def _check_run_state(
     workflow_db: Path,
     run_id: str,
     issues: list[PreflightIssue],
+    *,
+    config_snapshot_id: str,
+    resume: bool,
 ) -> None:
-    """Confirm that a read-only SQLite workflow state contains ``run_id``."""
+    """Check the existing run before writing any new configuration snapshot."""
     if not workflow_db.is_file():
         issues.append(
             PreflightIssue(
@@ -308,21 +336,37 @@ def _check_resume_state(
         )
         return
     try:
-        database_uri = f"file:{workflow_db.resolve()}?mode=ro"
+        database_uri = f"{workflow_db.resolve().as_uri()}?mode=ro"
         with closing(sqlite3.connect(database_uri, uri=True)) as connection:
-            exists = connection.execute(
-                "SELECT 1 FROM runs WHERE run_id = ?", (run_id,)
+            row = connection.execute(
+                "SELECT payload FROM runs WHERE run_id = ?", (run_id,)
             ).fetchone()
-    except sqlite3.Error as error:
+        stored = from_json(row[0], WorkflowRun) if row is not None else None
+    except (sqlite3.Error, SerializationError, CoreValidationError) as error:
         issues.append(
             PreflightIssue(
                 "RESUME_STATE_MISSING", f"workflow state is unreadable: {error}"
             )
         )
         return
-    if exists is None:
+    if stored is None:
+        if resume:
+            issues.append(
+                PreflightIssue(
+                    "RESUME_STATE_MISSING", f"workflow run not found: {run_id}"
+                )
+            )
+        return
+    if (
+        stored.config_snapshot_ref.checksum != f"sha256:{config_snapshot_id}"
+        or stored.code_version != WORKFLOW_CODE_VERSION
+    ):
         issues.append(
-            PreflightIssue("RESUME_STATE_MISSING", f"workflow run not found: {run_id}")
+            PreflightIssue(
+                "RUN_INPUT_MISMATCH",
+                "The existing run uses a different configuration or code version. "
+                "Use a new run ID or resume with the original configuration and version.",
+            )
         )
 
 

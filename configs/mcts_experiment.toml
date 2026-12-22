@@ -20,8 +20,8 @@ name = "csi300"
 new_stock_min_age_years = 1
 
 [returns]
-single_factor = "close_t1_over_close_t"
-suspension_compression = "clip_10_percent"
+single_factor = "open_t2_over_open_t1"
+suspension_compression = "none"
 horizon_days = 1
 
 [preprocessing]

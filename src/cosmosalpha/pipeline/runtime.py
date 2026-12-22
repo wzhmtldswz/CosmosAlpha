@@ -15,7 +15,6 @@ from pathlib import Path
 from time import perf_counter
 from typing import Protocol
 
-from cosmosalpha import __version__
 from cosmosalpha.agents import (
     AcceptanceDecision,
     BranchOutcome,
@@ -61,7 +60,6 @@ from cosmosalpha.data import (
     QlibMarketDataProvider,
 )
 from cosmosalpha.evaluation import (
-    EVALUATION_PROTOCOL_ID,
     GPLEARN_NEUTRALIZED_PROTOCOL_ID,
     AcceptancePolicy,
     EvaluationInputCache,
@@ -71,6 +69,7 @@ from cosmosalpha.evaluation import (
     GraphCorrelationEngine,
     GraphCorrelationProtocol,
     ReferenceFactorValuesProvider,
+    evaluation_protocol_for_returns,
 )
 from cosmosalpha.factors import (
     FactorCalculationCache,
@@ -146,7 +145,7 @@ from cosmosalpha.pipeline.loop import (
 from cosmosalpha.pipeline.mcts.controller import MCTSController
 from cosmosalpha.pipeline.mcts.stub_agents import MCTSFeedbackStub, MCTSHypothesisStub
 from cosmosalpha.pipeline.multicycle import MultiCycleController
-from cosmosalpha.pipeline.preflight import run_preflight
+from cosmosalpha.pipeline.preflight import WORKFLOW_CODE_VERSION, run_preflight
 from cosmosalpha.storage import (
     LocalArtifactRepository,
     LocalExperimentRepository,
@@ -647,7 +646,7 @@ class CosmosAlphaRuntime:
                 context=base_context,
                 data_snapshot=snapshot,
                 config_snapshot_ref=self._config_snapshot_ref,
-                code_version=__version__,
+                code_version=WORKFLOW_CODE_VERSION,
                 resume=resume,
             )
             cycle_results = (cycle_result,)
@@ -665,7 +664,7 @@ class CosmosAlphaRuntime:
                 base_context=base_context,
                 data_snapshot=snapshot,
                 config_snapshot_ref=self._config_snapshot_ref,
-                code_version=__version__,
+                code_version=WORKFLOW_CODE_VERSION,
                 resume=resume,
             )
             cycle_results = multi_result.cycle_results
@@ -804,7 +803,7 @@ class CosmosAlphaRuntime:
             data_snapshot=snapshot,
             base_context=base_context,
             config_snapshot_ref=self._config_snapshot_ref,
-            code_version=__version__,
+            code_version=WORKFLOW_CODE_VERSION,
             run_id=self._run_id,
             persist_id="mcts-tree",
             max_iterations=settings.max_iterations,
@@ -914,7 +913,7 @@ class CosmosAlphaRuntime:
                 context_ref=root_context_ref,
                 data_snapshot_ref=data_snapshot_ref,
                 config_snapshot_ref=self._config_snapshot_ref,
-                code_version=__version__,
+                code_version=WORKFLOW_CODE_VERSION,
                 status=WorkflowRunStatus.ACTIVE,
                 created_at=self._clock(),
                 completed_at=None,
@@ -1149,7 +1148,7 @@ class CosmosAlphaRuntime:
                 context=base_context,
                 data_snapshot=snapshot,
                 config_snapshot_ref=self._config_snapshot_ref,
-                code_version=__version__,
+                code_version=WORKFLOW_CODE_VERSION,
                 resume=resume,
             )
         except Exception:
@@ -1293,7 +1292,7 @@ class CosmosAlphaRuntime:
                 context_ref=root_context_ref,
                 data_snapshot_ref=data_snapshot_ref,
                 config_snapshot_ref=self._config_snapshot_ref,
-                code_version=__version__,
+                code_version=WORKFLOW_CODE_VERSION,
                 status=WorkflowRunStatus.ACTIVE,
                 created_at=self._clock(),
                 completed_at=None,
@@ -1626,7 +1625,9 @@ class RuntimeBuilder:
                 raise FormalRuntimeError("GRAPH_ACCEPTANCE_GATE_MISMATCH")
 
             factor_calculation_cache = FactorCalculationCache()
-            forward_return_calculator = ForwardReturnCalculator(artifacts)
+            forward_return_calculator = ForwardReturnCalculator(
+                artifacts, config=self._config.returns
+            )
             evaluation_input_cache = EvaluationInputCache()
 
             def build_graph_loop(
@@ -1848,7 +1849,8 @@ def _build_loop(
             artifacts,
             calculation_cache=factor_calculation_cache,
         ),
-        forward_return_calculator=forward_return_calculator,
+        forward_return_calculator=forward_return_calculator
+        or ForwardReturnCalculator(artifacts, config=config.returns),
         preprocessor=GplearnNeutralizedPreprocessor(
             artifacts,
             min_cross_section_samples=_cross_section_minimum(config),
@@ -1856,6 +1858,7 @@ def _build_loop(
         ),
         evaluator=FactorEvaluator(
             artifacts,
+            return_config=config.returns,
             min_cross_section_samples=_cross_section_minimum(config),
             min_daily_effective_stock_ratio=(
                 config.evaluation.min_daily_effective_stock_ratio
@@ -1943,7 +1946,7 @@ def _run_parallel_branch_worker(task: _BranchTask) -> ObjectRef:
                 run_context=task.root_context,
                 data_snapshot=task.data_snapshot,
                 config_snapshot_ref=task.config_snapshot_ref,
-                code_version=__version__,
+                code_version=WORKFLOW_CODE_VERSION,
                 complete_run=False,
                 resume=task.resume,
             )
@@ -2401,7 +2404,7 @@ def _graph_correlation_protocol(
         protocol_id="graph-correlation/daily-cross-sectional-pearson/v1",
         data_snapshot_id=snapshot.snapshot_id,
         preprocessing_protocol_id=GPLEARN_NEUTRALIZED_PROTOCOL_ID,
-        evaluation_protocol_id=EVALUATION_PROTOCOL_ID,
+        evaluation_protocol_id=evaluation_protocol_for_returns(config.returns),
         min_cross_section_samples=config.evaluation.min_cross_section_samples,
         min_daily_effective_stock_ratio=(
             config.evaluation.min_daily_effective_stock_ratio

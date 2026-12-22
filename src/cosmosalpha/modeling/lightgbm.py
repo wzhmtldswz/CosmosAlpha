@@ -9,7 +9,7 @@ import multiprocessing
 import os
 import platform
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +26,7 @@ from cosmosalpha.core import (
     CoreError,
     ObjectRef,
     QlibSourceConfig,
+    ReturnsConfig,
     decode_record_artifact,
     encode_columnar_records,
     stable_sha256,
@@ -39,13 +40,21 @@ from cosmosalpha.data import (
     QlibFieldMapping,
     QlibMarketDataProvider,
 )
-from cosmosalpha.data.qlib_mask import read_mask_new_stock_min_age_years
-from cosmosalpha.evaluation import ForwardReturnCalculator, preprocess_feature_values
+from cosmosalpha.data.qlib_mask import (
+    read_mask_new_stock_min_age_years,
+    read_opening_mask_manifest,
+)
+from cosmosalpha.evaluation import (
+    MIN_OPEN_PRICE,
+    ForwardReturnCalculator,
+    preprocess_feature_values,
+)
 from cosmosalpha.evaluation._statistics import safe_pearson
 from cosmosalpha.factors import CalculationFrame, FactorCalculator, evaluate_factor_spec
 from cosmosalpha.modeling.config import (
     DateSegmentConfig,
     LightGBMIntegrationConfig,
+    ModelSegmentsConfig,
     QlibLightGBMConfig,
     create_lightgbm_config_snapshot,
 )
@@ -648,15 +657,26 @@ def _run_lightgbm_integration(
     data_snapshot_ref = objects.put_object(
         "data_snapshot", snapshot.snapshot_id, snapshot
     )
-    required_fields = _required_market_fields(source.specs)
+    price_field = config.label.price_field
+    required_fields = _required_market_fields(source.specs, price_field=price_field)
     frame = FactorCalculator(artifacts).load_frame(snapshot, required_fields)
-    forward_return_result = ForwardReturnCalculator(artifacts).calculate(snapshot)
+    forward_return_result = ForwardReturnCalculator(
+        artifacts,
+        config=ReturnsConfig(single_factor=config.label.return_definition),
+        include_close_diagnostic=False,
+    ).calculate(snapshot)
     raw_returns = _aligned_artifact_values(
         artifacts,
         forward_return_result.return_values_ref,
         frame.datetimes,
         frame.instruments,
         "forward_return",
+    )
+    raw_returns = _limit_labels_to_segments(
+        raw_returns,
+        frame.datetimes,
+        config.segments,
+        exit_offset=config.label.horizon_days + int(price_field == "open"),
     )
     features, feature_exclusions = _calculate_model_features(
         config,
@@ -1087,8 +1107,10 @@ def _validate_source_compatibility(
         raise LightGBMIntegrationError("SOURCE_MODEL_DATA_IDENTITY_MISMATCH: universe")
 
 
-def _required_market_fields(specs: tuple[FactorSpec, ...]) -> tuple[str, ...]:
-    required = {"close"}
+def _required_market_fields(
+    specs: tuple[FactorSpec, ...], *, price_field: str
+) -> tuple[str, ...]:
+    required = {price_field}
     for spec in specs:
         required.update(spec.required_fields)
     unsupported = required - set(MARKET_DATA_FIELDS)
@@ -1120,7 +1142,7 @@ def _load_model_snapshot(
         end_date=config.data.end_date,
         warmup_start_date=config.data.warmup_start_date,
         frequency=config.data.frequency,
-        fields=_required_market_fields(specs),
+        fields=_required_market_fields(specs, price_field=config.label.price_field),
         dataset_version=config.data.dataset_version,
         price_adjustment=config.data.price_adjustment,
         schema_version="market-data/1.0",
@@ -1421,7 +1443,8 @@ def _build_qlib_dataset(
     import pandas as pd
     from qlib.data.dataset import DatasetH
     from qlib.data.dataset.handler import DataHandlerLP
-    from qlib.data.dataset.processor import CSRankNorm
+    from qlib.data.dataset.loader import StaticDataLoader
+    from qlib.data.dataset.processor import CSRankNorm, DropnaLabel
 
     index = pd.MultiIndex.from_arrays(
         [pd.to_datetime(datetimes), instruments],
@@ -1443,16 +1466,16 @@ def _build_qlib_dataset(
     )
     test = _segment_mask(date_values, config.segments.test)
     any_feature = np.any(np.isfinite(feature_frame.to_numpy(dtype=float)), axis=1)
-    normalized_label = dataset_frame[("label", "LABEL0")].to_numpy(dtype=float)
-    keep = (train_or_valid & any_feature & np.isfinite(normalized_label)) | (
-        test & any_feature
-    )
+    keep = (train_or_valid | test) & any_feature
     dataset_frame = dataset_frame.loc[keep]
     raw_label = raw_label.loc[keep]
     if dataset_frame.empty:
         raise LightGBMIntegrationError("MODEL_DATASET_EMPTY")
     dataset = DatasetH(
-        handler=DataHandlerLP.from_df(dataset_frame),
+        handler=DataHandlerLP(
+            data_loader=StaticDataLoader(dataset_frame),
+            learn_processors=[DropnaLabel()],
+        ),
         segments={
             "train": (
                 config.segments.train.start_date,
@@ -1468,14 +1491,36 @@ def _build_qlib_dataset(
             ),
         },
     )
-    for segment in ("train", "valid", "test"):
-        if dataset.prepare(segment).empty:
+    for segment, data_key in (
+        ("train", DataHandlerLP.DK_L),
+        ("valid", DataHandlerLP.DK_L),
+        ("test", DataHandlerLP.DK_I),
+    ):
+        if dataset.prepare(segment, data_key=data_key).empty:
             raise LightGBMIntegrationError(f"MODEL_SEGMENT_EMPTY: {segment}")
     return dataset, raw_label
 
 
 def _segment_mask(values: np.ndarray, segment: DateSegmentConfig) -> np.ndarray:
     return (values >= segment.start_date) & (values <= segment.end_date)
+
+
+def _limit_labels_to_segments(
+    raw_returns: np.ndarray,
+    datetimes: Sequence[str],
+    segments: ModelSegmentsConfig,
+    *,
+    exit_offset: int,
+) -> np.ndarray:
+    """Keep labels whose exit falls within the signal's model segment."""
+    dates = np.asarray(datetimes)
+    calendar, date_positions = np.unique(dates, return_inverse=True)
+    exit_positions = date_positions + exit_offset
+    contained = np.zeros(dates.shape, dtype=bool)
+    for segment in (segments.train, segments.valid, segments.test):
+        stop = np.searchsorted(calendar, segment.end_date, side="right")
+        contained |= _segment_mask(dates, segment) & (exit_positions < stop)
+    return np.where(contained, raw_returns, np.nan)
 
 
 def _fit_qlib_model(
@@ -1640,15 +1685,13 @@ def _run_qlib_backtest(
 
     try:
         import qlib
-        from qlib.backtest import backtest
+        from qlib.backtest import Exchange, backtest
         from qlib.contrib.evaluate import risk_analysis
         from qlib.data import D
 
-        qlib.init(
-            provider_uri=os.path.expanduser(config.qlib.market.provider_uri),
-            region=config.qlib.region,
-            dataset_cache=None,
-        )
+        market_uri = os.path.expanduser(config.qlib.market.provider_uri)
+        qlib_settings = {"region": config.qlib.region, "dataset_cache": None}
+        qlib.init(provider_uri=market_uri, **qlib_settings)
         test = config.segments.test
         instruments = D.instruments(config.universe.name)
         codes = D.list_instruments(
@@ -1659,6 +1702,97 @@ def _run_qlib_backtest(
         )
         if not codes:
             raise LightGBMIntegrationError("PORTFOLIO_BACKTEST_EMPTY_UNIVERSE")
+
+        mask_uri = Path(config.qlib.mask.provider_uri).expanduser()
+        opening_manifest = read_opening_mask_manifest(mask_uri)
+        opening_limits = None
+        if opening_manifest is not None:
+            mask_expressions = {
+                field.field_name: field.expression for field in config.qlib.mask.fields
+            }
+            try:
+                qlib.init(provider_uri=str(mask_uri), **qlib_settings)
+                start, end = test.start_date, test.end_date
+                if isinstance(mask_start := opening_manifest.get("start"), str):
+                    start = max(start, mask_start)
+                if isinstance(mask_end := opening_manifest.get("end"), str):
+                    end = min(end, mask_end)
+                mask_codes = codes
+                mask_universe = opening_manifest.get("universe")
+                if start <= end and isinstance(mask_universe, str):
+                    coverage = D.list_instruments(
+                        D.instruments(mask_universe),
+                        start_time=start,
+                        end_time=end,
+                        as_list=False,
+                    )
+                    mask_codes = {
+                        code: coverage[code] for code in codes if code in coverage
+                    }
+                if start <= end and mask_codes:
+                    tradable = D.features(
+                        mask_codes,
+                        [
+                            mask_expressions[name]
+                            for name in ("entry_tradable_mask", "exit_tradable_mask")
+                        ],
+                        start_time=start,
+                        end_time=end,
+                        freq="day",
+                    )
+                    opening_limits = ~tradable.eq(1).fillna(False)
+                    opening_limits.columns = ["limit_buy", "limit_sell"]
+            finally:
+                qlib.init(provider_uri=market_uri, **qlib_settings)
+
+        previous_close_field = "Ref($close,1)"
+
+        class OpenPriceExchange(Exchange):
+            """Require an executable opening quote for each daily trade."""
+
+            def _update_limit(self, limit_threshold: float) -> None:
+                """Populate directional limits using information available at open."""
+                previous_close = self.quote_df[previous_close_field]
+                valid_reference = np.isfinite(previous_close) & (previous_close > 0)
+                opening_change = (
+                    self.quote_df[self.buy_price].div(
+                        previous_close.where(valid_reference)
+                    )
+                    - 1.0
+                )
+                unknown = ~np.isfinite(opening_change)
+                self.quote_df["limit_buy"] = unknown | opening_change.ge(
+                    limit_threshold
+                )
+                self.quote_df["limit_sell"] = unknown | opening_change.le(
+                    -limit_threshold
+                )
+                if opening_limits is not None:
+                    self.quote_df.update(opening_limits)
+
+            def is_stock_tradable(
+                self,
+                stock_id: str,
+                start_time: pd.Timestamp,
+                end_time: pd.Timestamp,
+                direction: int | None = None,
+            ) -> bool:
+                """Check the opening quote and the order's directional limit."""
+                if stock_id not in self.quote.get_all_stock():
+                    return False
+                price = cast(
+                    float | None,
+                    self.get_quote_info(stock_id, start_time, end_time, self.buy_price),
+                )
+                return (
+                    price is not None
+                    and math.isfinite(price)
+                    and price > MIN_OPEN_PRICE
+                    and not self.check_stock_limit(
+                        stock_id, start_time, end_time, direction
+                    )
+                )
+
         settings = config.backtest
         # Qlib 0.9.7 turns ``benchmark=None`` into its SH000300 default inside
         # Account.  A zero series avoids that provider lookup; it is retained
@@ -1701,14 +1835,22 @@ def _run_qlib_backtest(
             benchmark=zero_benchmark,
             account=settings.account,
             exchange_kwargs={
-                "codes": codes,
-                "limit_threshold": settings.limit_threshold,
-                "deal_price": settings.deal_price,
-                "open_cost": settings.open_cost,
-                "close_cost": settings.close_cost,
-                "min_cost": settings.min_cost,
-                "impact_cost": settings.impact_cost,
-                "trade_unit": settings.trade_unit,
+                "exchange": {
+                    "class": OpenPriceExchange,
+                    "kwargs": {
+                        "start_time": test.start_date,
+                        "end_time": test.end_date,
+                        "codes": codes,
+                        "limit_threshold": settings.limit_threshold,
+                        "subscribe_fields": [previous_close_field],
+                        "deal_price": settings.deal_price,
+                        "open_cost": settings.open_cost,
+                        "close_cost": settings.close_cost,
+                        "min_cost": settings.min_cost,
+                        "impact_cost": settings.impact_cost,
+                        "trade_unit": settings.trade_unit,
+                    },
+                },
             },
         )
     except LightGBMIntegrationError:

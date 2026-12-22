@@ -21,6 +21,7 @@ from cosmosalpha.core import (
     stable_sha256,
     to_json_value,
 )
+from cosmosalpha.core.config import CLOSE_RETURN_DEFINITION, OPEN_RETURN_DEFINITION
 
 LIGHTGBM_CONFIG_SCHEMA_VERSION = "lightgbm-integration-config/1.2"
 LIGHTGBM_CONFIG_SNAPSHOT_SCHEMA_VERSION = "lightgbm-config-snapshot/1.0"
@@ -29,6 +30,8 @@ LIGHTGBM_MONTHLY_CONFIG_SNAPSHOT_SCHEMA_VERSION = "lightgbm-monthly-config-snaps
 MODEL_FEATURE_PREPROCESSING_PROTOCOL = "model_feature_mad_zscore_v1"
 MODEL_FEATURE_NEUTRALIZED_PROTOCOL = "model_feature_neutralized_v1"
 MODEL_LABEL_PROTOCOL = "qlib_cs_rank_norm_v1"
+MONTHLY_OPEN_RETURN_DEFINITION = "open_t21_over_open_t1"
+MONTHLY_CLOSE_RETURN_DEFINITION = "close_t20_over_close_t"
 
 QLIB_ALPHA158_MODEL_DEFAULTS: dict[str, JsonValue] = {
     "loss": "mse",
@@ -223,17 +226,21 @@ class CorrelationFilterConfig:
 
 @dataclass(frozen=True, slots=True)
 class LabelConfig:
-    """One fixed next-day return target and learning transform."""
+    """One daily return target and learning transform."""
 
     return_definition: str
     horizon_days: int
     normalization: str
 
     def __post_init__(self) -> None:
-        """Reject label semantics outside the v1 contract."""
-        if self.return_definition != "close_t1_over_close_t":
+        """Validate the daily label convention."""
+        if self.return_definition not in (
+            OPEN_RETURN_DEFINITION,
+            CLOSE_RETURN_DEFINITION,
+        ):
             raise CoreValidationError(
-                "label.return_definition must be 'close_t1_over_close_t'"
+                f"label.return_definition must be {OPEN_RETURN_DEFINITION!r} "
+                f"or {CLOSE_RETURN_DEFINITION!r}"
             )
         if self.horizon_days != 1:
             raise CoreValidationError("label.horizon_days must be 1")
@@ -241,6 +248,11 @@ class LabelConfig:
             raise CoreValidationError(
                 f"label.normalization must be {MODEL_LABEL_PROTOCOL!r}"
             )
+
+    @property
+    def price_field(self) -> str:
+        """Return the price field used by the label."""
+        return "open" if self.return_definition == OPEN_RETURN_DEFINITION else "close"
 
 
 @dataclass(frozen=True, slots=True)
@@ -442,17 +454,21 @@ class MonthlySamplingConfig:
 
 @dataclass(frozen=True, slots=True)
 class MonthlyLabelConfig:
-    """Fixed 20-trading-day close-to-close model label."""
+    """Fixed 20-trading-day model label."""
 
     return_definition: str
     horizon_days: int
     normalization: str
 
     def __post_init__(self) -> None:
-        """Validate monthly label semantics."""
-        if self.return_definition != "close_t20_over_close_t":
+        """Validate the monthly label convention."""
+        if self.return_definition not in (
+            MONTHLY_OPEN_RETURN_DEFINITION,
+            MONTHLY_CLOSE_RETURN_DEFINITION,
+        ):
             raise CoreValidationError(
-                "label.return_definition must be 'close_t20_over_close_t'"
+                f"label.return_definition must be {MONTHLY_OPEN_RETURN_DEFINITION!r} "
+                f"or {MONTHLY_CLOSE_RETURN_DEFINITION!r}"
             )
         if self.horizon_days != 20:
             raise CoreValidationError("label.horizon_days must be 20")
@@ -460,6 +476,15 @@ class MonthlyLabelConfig:
             raise CoreValidationError(
                 f"label.normalization must be {MODEL_LABEL_PROTOCOL!r}"
             )
+
+    @property
+    def price_field(self) -> str:
+        """Return the price field used by the label."""
+        return (
+            "open"
+            if self.return_definition == MONTHLY_OPEN_RETURN_DEFINITION
+            else "close"
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -645,7 +670,7 @@ def load_lightgbm_integration_config_values(
         normalized,
         "label",
         {
-            "return_definition": "close_t1_over_close_t",
+            "return_definition": OPEN_RETURN_DEFINITION,
             "horizon_days": 1,
             "normalization": MODEL_LABEL_PROTOCOL,
         },
@@ -752,7 +777,7 @@ def load_lightgbm_monthly_integration_config_values(
         normalized,
         "label",
         {
-            "return_definition": "close_t20_over_close_t",
+            "return_definition": MONTHLY_OPEN_RETURN_DEFINITION,
             "horizon_days": 20,
             "normalization": MODEL_LABEL_PROTOCOL,
         },

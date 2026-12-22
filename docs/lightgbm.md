@@ -97,16 +97,22 @@ Uncomputable statistics or insufficient coverage also produce recorded exclusion
 reasons. The three thresholds are omitted from the public example and do not
 affect admission while filtering is disabled.
 
-## Fixed label protocol
+## Labels
 
-The entire `[label]` section may be omitted. The loader supplies these fixed
-values:
+`[label]` is optional.
 
-| Setting | Fixed default | Meaning |
+| Setting | Default | Meaning |
 |---|---|---|
-| `label.return_definition` | `close_t1_over_close_t` | Shared daily forward close-return convention. |
-| `label.horizon_days` | `1` | Daily label horizon. Changing this to another integer does not switch the period. |
+| `label.return_definition` | `open_t2_over_open_t1` | Default return from the next open to the following open. Choose `close_t1_over_close_t` for the signal day's close to the next close. |
+| `label.horizon_days` | `1` | One trading session between entry and exit. |
 | `label.normalization` | `qlib_cs_rank_norm_v1` | Qlib cross-sectional rank normalization for learning labels. Raw returns are retained for signal evaluation. |
+
+The default aligns with TopkDropout's next-open execution. Model labels end
+within their own train, validation, or test segment.
+
+`train-lightgbm-monthly` uses a 20-session holding period with
+`open_t21_over_open_t1` as the default and `close_t20_over_close_t` as the
+closing-price option.
 
 ## Model hyperparameters
 
@@ -153,7 +159,7 @@ returns deduct actual trading costs without subtracting a market benchmark.
 | `backtest.only_tradable` | `false` | Whether to construct candidates only from tradable stocks. `false` still respects the trading engine's execution restrictions. |
 | `backtest.forbid_all_trade_at_limit` | `true` | Whether to prohibit both buy and sell trades at price limits, enforced by the Qlib strategy and exchange. |
 | `backtest.risk_degree` | `0.95` | Target fraction of capital invested, a finite float in `(0,1]`. |
-| `backtest.limit_threshold` | `0.095` | Daily return threshold used by Qlib to identify price limits, a float in `[0,1]`. This is not a transaction fee. |
+| `backtest.limit_threshold` | `0.095` | Opening return threshold relative to the preceding close, a float in `[0,1]`. Used outside opening mask coverage. |
 | `backtest.open_cost` | `0.0` | Buy-side cost rate, a nonnegative finite float. |
 | `backtest.close_cost` | `0.0` | Sell-side cost rate, a nonnegative finite float. |
 | `backtest.min_cost` | `0` | Minimum cost per trade, a nonnegative integer. |
@@ -162,7 +168,12 @@ returns deduct actual trading costs without subtracting a market benchmark.
 | `backtest.benchmark` | Empty string | Fixed, omitted from the public example. The entry point uses a zero benchmark to satisfy Qlib's report structure. |
 | `backtest.method_sell` | `bottom` | Fixed, omitted from the public example: sell lower-signal stocks first. |
 | `backtest.method_buy` | `top` | Fixed, omitted from the public example: buy higher-signal stocks first. |
-| `backtest.deal_price` | `open` | Fixed, omitted from the public example: execute at the opening price. |
+| `backtest.deal_price` | `open` | Fixed, omitted from the public example. Trades require a valid opening quote. |
+
+Mask providers with `"rule": "open"` in `manifest.json` supply directional
+buy and sell eligibility within their declared universe and dates. Unknown
+eligibility blocks the corresponding trade. Positions remain held when their
+sale is blocked.
 
 All four costs are zero in the example, omission defaults, and actual arguments
 passed to the engine. Changing `n_drop` or `hold_thresh` does not switch this

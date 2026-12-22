@@ -14,7 +14,9 @@ import pytest
 import cosmosalpha.modeling.lightgbm as modeling
 from cosmosalpha.core import CoreValidationError, stable_sha256, to_json, to_json_value
 from cosmosalpha.data import FixedSampleMarketDataProvider, MarketDataRequest
+from cosmosalpha.evaluation import forward_session_returns
 from cosmosalpha.modeling import (
+    LIGHTGBM_MONTHLY_CONFIG_SCHEMA_VERSION,
     DateSegmentConfig,
     FactorExclusion,
     FactorSelectionResult,
@@ -26,7 +28,9 @@ from cosmosalpha.modeling import (
     SignalMetrics,
     load_lightgbm_integration_config,
     load_lightgbm_integration_config_values,
+    load_lightgbm_monthly_integration_config_values,
     select_factors_greedily,
+    select_month_end_rows,
 )
 from cosmosalpha.storage import LocalArtifactRepository, LocalExperimentRepository
 from tests.fixtures import candidate, model_config, write_factor_source
@@ -68,6 +72,7 @@ def test_daily_example_and_omitted_cost_defaults_are_zero() -> None:
     assert isinstance(values, dict)
     values.pop("backtest")
     values.pop("correlation_filter")
+    values.pop("label")
     values.pop("factor_source")
     values["factor_source"] = {"storage_root": "runs", "run_id": "source"}
     defaults = load_lightgbm_integration_config_values(values)
@@ -75,7 +80,7 @@ def test_daily_example_and_omitted_cost_defaults_are_zero() -> None:
         assert checked.factor_source.include_rejected_factors
         assert not checked.correlation_filter.enabled
         assert checked.label.horizon_days == 1
-        assert checked.label.return_definition == "close_t1_over_close_t"
+        assert checked.label.return_definition == "open_t2_over_open_t1"
         assert checked.label.normalization == "qlib_cs_rank_norm_v1"
         assert checked.feature_preprocessing.neutralization_enabled
         assert checked.feature_preprocessing.protocol == "model_feature_neutralized_v1"
@@ -101,6 +106,98 @@ def test_daily_example_and_omitted_cost_defaults_are_zero() -> None:
         assert checked.backtest.method_sell == "bottom"
         assert checked.backtest.method_buy == "top"
         assert checked.backtest.deal_price == "open"
+
+
+def test_model_uses_in_window_labels_and_retains_final_validation_signal(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("qlib")
+    dates = (
+        "2020-01-06",
+        "2020-01-07",
+        "2020-01-08",
+        "2020-01-09",
+        "2020-01-10",
+        "2020-01-13",
+        "2020-01-14",
+        "2020-01-15",
+        "2020-01-16",
+    )
+    config = model_config(tmp_path)
+    segments = replace(
+        config.segments,
+        train=DateSegmentConfig(dates[0], dates[2]),
+        valid=DateSegmentConfig(dates[3], dates[5]),
+        test=DateSegmentConfig(dates[6], dates[8]),
+    )
+    config = replace(
+        config,
+        segments=segments,
+        data=replace(config.data, start_date=dates[0], end_date=dates[-1]),
+    )
+    returns = modeling._limit_labels_to_segments(
+        np.full(len(dates), 0.05), dates, segments, exit_offset=2
+    )
+    np.testing.assert_allclose(returns, [0.05, np.nan, np.nan] * 3)
+    dataset, _ = modeling._build_qlib_dataset(
+        config,
+        ("factor",),
+        {"factor": np.arange(len(dates), dtype=float)},
+        returns,
+        dates,
+        ("sh600000",) * len(dates),
+    )
+    assert len(dataset.prepare("train", data_key="learn")) == 1
+    assert len(dataset.prepare("valid", data_key="learn")) == 1
+    assert dataset.prepare("valid", data_key="infer").index[-1][0].isoformat()[:10] == (
+        dates[5]
+    )
+
+
+@pytest.mark.parametrize(("price_field", "entry_offset"), (("open", 1), ("close", 0)))
+def test_month_end_labels_follow_configured_price_session(
+    price_field: str, entry_offset: int
+) -> None:
+    values = to_json_value(
+        load_lightgbm_integration_config("configs/lightgbm_integration.example.toml")
+    )
+    assert isinstance(values, dict)
+    values["schema_version"] = LIGHTGBM_MONTHLY_CONFIG_SCHEMA_VERSION
+    values.pop("label")
+    if price_field == "close":
+        values["label"] = {"return_definition": "close_t20_over_close_t"}
+    config = load_lightgbm_monthly_integration_config_values(values)
+    assert config.label.price_field == price_field
+
+    calendar = np.arange("2020-01-31", "2020-03-03", dtype="datetime64[D]")
+    dates = tuple(np.datetime_as_string(calendar[np.is_busday(calendar)]))
+    exit_offset = 20 + entry_offset
+    assert select_month_end_rows(
+        dates,
+        start_date=dates[0],
+        end_date=dates[exit_offset - 1],
+        horizon=20,
+        entry_offset=entry_offset,
+    ) == ((), ())
+    rows, sampled_dates = select_month_end_rows(
+        dates,
+        start_date=dates[0],
+        end_date=dates[exit_offset],
+        horizon=20,
+        entry_offset=entry_offset,
+    )
+    assert (rows, sampled_dates) == ((0,), ("2020-01-31",))
+    prices = np.arange(100, 100 + len(dates), dtype=float)
+    returns = forward_session_returns(
+        prices,
+        datetimes=np.asarray(dates),
+        instruments=np.repeat("sh600000", len(dates)),
+        holding_period=20,
+        price_field=price_field,
+    )
+    assert returns[rows[0]] == pytest.approx(
+        prices[exit_offset] / prices[entry_offset] - 1.0
+    )
 
 
 @pytest.mark.parametrize("enabled", [True, False])
@@ -218,6 +315,9 @@ def test_legacy_graph_source_snapshot_remains_readable(tmp_path: Path) -> None:
     snapshot = json.loads(snapshot_path.read_bytes())
     snapshot["config"].pop("mcts")
     snapshot["config"]["schema_version"] = "experiment-config/1.5"
+    snapshot["config"]["returns"].update(
+        single_factor="close_t1_over_close_t", suspension_compression="clip_10_percent"
+    )
     snapshot["redacted_json"] = to_json(snapshot["config"])
     snapshot["snapshot_id"] = stable_sha256(snapshot["config"])
     legacy_path = snapshot_path.with_name(f'{snapshot["snapshot_id"]}.json')
@@ -296,9 +396,15 @@ def test_model_source_identity_checks_allow_relocation(tmp_path: Path) -> None:
             modeling._validate_source_compatibility(invalid, source)
 
 
-def test_model_preflight_needs_no_market_manifest(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "definition", ("open_t2_over_open_t1", "close_t1_over_close_t")
+)
+def test_model_preflight_needs_no_market_manifest(
+    tmp_path: Path, definition: str
+) -> None:
     write_factor_source(tmp_path)
     config = model_config(tmp_path)
+    config = replace(config, label=replace(config.label, return_definition=definition))
     assert not (
         Path(config.qlib.market.provider_uri) / "cosmosalpha_market_manifest.json"
     ).exists()
@@ -329,12 +435,19 @@ def test_model_preflight_checks_source_without_outputs(
     assert not (tmp_path / "invalid-model").exists()
 
 
+@pytest.mark.parametrize(
+    ("definition", "price_field"),
+    (("open_t2_over_open_t1", "open"), ("close_t1_over_close_t", "close")),
+)
 def test_model_assembly_passes_all_features_and_saves_outputs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    definition: str,
+    price_field: str,
 ) -> None:
     write_factor_source(tmp_path)
     config = model_config(tmp_path)
+    config = replace(config, label=replace(config.label, return_definition=definition))
     observed: dict[str, object] = {}
 
     class FakeBooster:
@@ -367,7 +480,7 @@ def test_model_assembly_passes_all_features_and_saves_outputs(
                 end_date="2020-01-04",
                 warmup_start_date="2020-01-01",
                 frequency="1d",
-                fields=("close", "volume"),
+                fields=(price_field, "volume"),
                 dataset_version="fixed-model",
                 price_adjustment="post_adjusted",
                 schema_version="market-data/1.0",
@@ -433,9 +546,11 @@ def test_model_assembly_passes_all_features_and_saves_outputs(
     assert not selection.excluded_factors
 
 
-def test_daily_backtest_passes_zero_costs_and_daily_executor(
+@pytest.mark.parametrize("mask_scope", ("legacy", "full", "partial"))
+def test_daily_backtest_uses_opening_limits_and_passes_zero_costs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    mask_scope: str,
 ) -> None:
     qlib = pytest.importorskip("qlib")
     pd = pytest.importorskip("pandas")
@@ -443,13 +558,60 @@ def test_daily_backtest_passes_zero_costs_and_daily_executor(
     evaluate = importlib.import_module("qlib.contrib.evaluate")
     from types import SimpleNamespace
 
-    data_module = importlib.import_module("qlib.data")
-    data = SimpleNamespace(
-        instruments=lambda _: "all_a_share",
-        list_instruments=lambda *_args, **_kwargs: ["sh600000"],
-    )
-    monkeypatch.setattr(data_module, "D", data)
     config = model_config(tmp_path)
+    start, end = config.segments.test.start_date, "2020-01-05"
+    config = replace(
+        config,
+        data=replace(config.data, end_date=end),
+        segments=replace(config.segments, test=DateSegmentConfig(start, end)),
+    )
+    trade_date = pd.Timestamp(start)
+    stocks = tuple(f"sh{600000 + index}" for index in range(6))
+    index = pd.MultiIndex.from_product(
+        [stocks, [trade_date]], names=("instrument", "datetime")
+    )
+    if mask_scope != "legacy":
+        manifest = {"rule": "open"}
+        if mask_scope == "partial":
+            manifest.update(universe="opening_scope", start=start, end=start)
+        (Path(config.qlib.mask.provider_uri) / "manifest.json").write_text(
+            json.dumps(manifest), encoding="utf-8"
+        )
+    mask_rows = pd.DataFrame(
+        {
+            "$entry_tradable_mask": [1, 0, 1, 1, np.nan, np.nan],
+            "$exit_tradable_mask": [1, 1, 1, 0, np.nan, np.nan],
+        },
+        index=index,
+    )
+    coverage = {stocks[i]: [(trade_date, trade_date)] for i in (0, 1, 3, 4)}
+
+    def features(
+        codes: list[str] | dict[str, object],
+        fields: list[str],
+        *,
+        start_time: str,
+        end_time: str,
+        freq: str,
+    ) -> pd.DataFrame:
+        assert start_time == start and freq == "day"
+        if mask_scope == "partial":
+            assert codes == coverage and end_time == start
+        else:
+            assert mask_scope == "full" and end_time == end
+        return mask_rows.loc[list(codes), fields]
+
+    monkeypatch.setattr(
+        importlib.import_module("qlib.data"),
+        "D",
+        SimpleNamespace(
+            instruments=lambda name: name,
+            list_instruments=lambda name, **_: (
+                coverage if name == "opening_scope" else list(stocks)
+            ),
+            features=features,
+        ),
+    )
     observed: dict[str, object] = {}
     report = pd.DataFrame(
         {"return": [0.01, -0.02], "cost": [0.0, 0.0]},
@@ -472,11 +634,50 @@ def test_daily_backtest_passes_zero_costs_and_daily_executor(
     )
     metrics, _, _ = modeling._run_qlib_backtest(config, object())
     assert observed["executor"]["kwargs"]["time_per_step"] == "day"
-    fees = observed["exchange_kwargs"]
+    exchange_config = observed["exchange_kwargs"]["exchange"]
+    exchange_settings = exchange_config["kwargs"]
+    assert exchange_settings["deal_price"] == "open"
     assert all(
-        fees[name] == 0
+        exchange_settings[name] == 0
         for name in ("open_cost", "close_cost", "min_cost", "impact_cost")
     )
     assert observed["strategy"]["kwargs"]["topk"] == 50
     assert observed["strategy"]["kwargs"]["n_drop"] == 5
     assert metrics.annualized_return == 0.25
+
+    exchange = object.__new__(exchange_config["class"])
+    exchange.buy_price = "$open"
+    exchange.quote_df = pd.DataFrame(
+        {
+            "$open": [np.nan, 10.1, 11.0, 9.0, 10.0, 10.0],
+            "$close": [10.0, 11.1, 10.0, 10.0, 10.0, 10.0],
+            "$change": [0.0, 0.11, 0.0, 0.0, 0.0, 0.0],
+            "Ref($close,1)": [10.0, 10.0, 10.0, 10.0, 10.0, np.nan],
+        },
+        index=index,
+    )
+    exchange._update_limit(exchange_settings["limit_threshold"])
+    quotes = exchange.quote_df.droplevel("datetime").to_dict(orient="index")
+    exchange.quote = SimpleNamespace(
+        get_all_stock=lambda: quotes.keys(),
+        get_data=lambda stock, _start, _end, field, method=None: quotes[stock].get(
+            field, False
+        ),
+    )
+    buy = backtest_module.Order.BUY
+    sell = backtest_module.Order.SELL
+    assert not exchange.is_stock_tradable("sh600000", trade_date, trade_date)
+    assert not exchange.check_stock_suspended("sh600000", trade_date, trade_date)
+    assert exchange.get_close("sh600000", trade_date, trade_date) == 10.0
+    assert exchange.is_stock_tradable("sh600001", trade_date, trade_date, buy) == (
+        mask_scope == "legacy"
+    )
+    assert exchange.is_stock_tradable("sh600002", trade_date, trade_date, buy) == (
+        mask_scope == "full"
+    )
+    assert exchange.is_stock_tradable("sh600003", trade_date, trade_date, buy)
+    assert not exchange.is_stock_tradable("sh600003", trade_date, trade_date, sell)
+    assert exchange.is_stock_tradable("sh600004", trade_date, trade_date, buy) == (
+        mask_scope == "legacy"
+    )
+    assert not exchange.is_stock_tradable("sh600005", trade_date, trade_date, buy)

@@ -149,8 +149,7 @@ def mask_state_to_float(state: np.ndarray) -> np.ndarray:
     return output
 
 
-def read_mask_new_stock_min_age_years(provider_uri: Path) -> int | None:
-    """Read the optional new-stock eligibility policy from a Mask manifest."""
+def _read_mask_manifest(provider_uri: Path) -> dict[str, object] | None:
     manifest_path = provider_uri.expanduser() / "manifest.json"
     if not manifest_path.is_file():
         return None
@@ -160,6 +159,22 @@ def read_mask_new_stock_min_age_years(provider_uri: Path) -> int | None:
         raise ValueError(f"Invalid Mask manifest: {manifest_path}") from error
     if not isinstance(manifest, dict):
         raise ValueError(f"Invalid Mask manifest object: {manifest_path}")
+    return manifest
+
+
+def read_opening_mask_manifest(provider_uri: Path) -> dict[str, object] | None:
+    """Read the optional manifest for opening-time directional masks."""
+    manifest = _read_mask_manifest(provider_uri)
+    if manifest is not None and manifest.get("rule") == "open":
+        return manifest
+    return None
+
+
+def read_mask_new_stock_min_age_years(provider_uri: Path) -> int | None:
+    """Read the optional new-stock eligibility policy from a Mask manifest."""
+    manifest = _read_mask_manifest(provider_uri)
+    if manifest is None:
+        return None
     value = manifest.get("new_stock_min_age_years")
     if value is None:
         return None

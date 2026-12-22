@@ -29,6 +29,7 @@ from cosmosalpha.data.models import MARKET_DATA_FIELDS
 from cosmosalpha.evaluation import (
     AcceptancePolicy,
     FactorEvaluator,
+    ForwardReturnCalculator,
     GplearnNeutralizedPreprocessor,
 )
 from cosmosalpha.factors.expression import (
@@ -54,7 +55,6 @@ from cosmosalpha.pipeline.mcts.controller import MCTSController
 from cosmosalpha.pipeline.mcts.stub_agents import MCTSFeedbackStub
 from cosmosalpha.pipeline.smoke import (
     _build_smoke_snapshot,
-    _config_snapshot_ref,
     _research_context,
 )
 from cosmosalpha.storage import (
@@ -184,12 +184,16 @@ def run_mcts_live(
         artifact_repository=artifacts,
         experiment_repository=objects,
         workflow_metadata_repository=metadata,
+        forward_return_calculator=ForwardReturnCalculator(
+            artifacts, config=config.returns
+        ),
         preprocessor=GplearnNeutralizedPreprocessor(
             artifacts,
             min_cross_section_samples=config.evaluation.min_cross_section_samples,
         ),
         evaluator=FactorEvaluator(
             artifacts,
+            return_config=config.returns,
             min_cross_section_samples=config.evaluation.min_cross_section_samples,
             min_daily_effective_stock_ratio=(
                 config.evaluation.min_daily_effective_stock_ratio
@@ -222,7 +226,11 @@ def run_mcts_live(
         research_goal="MCTS search for daily alpha factors on CSI300.",
         constraints=("Use the provided seed expression as the factor.",),
     )
-    config_snapshot_ref = _config_snapshot_ref(artifacts)
+    config_snapshot_ref = artifacts.put_bytes(
+        snapshot_data.redacted_json.encode("utf-8"),
+        kind="config_snapshot",
+        media_type="application/json",
+    )
     objects.put_object("research_context", "live-mcts-context", base_context)
 
     mcts = MCTSController(
@@ -375,12 +383,16 @@ def run_mcts_live_multi(
         artifact_repository=artifacts,
         experiment_repository=objects,
         workflow_metadata_repository=metadata,
+        forward_return_calculator=ForwardReturnCalculator(
+            artifacts, config=config.returns
+        ),
         preprocessor=GplearnNeutralizedPreprocessor(
             artifacts,
             min_cross_section_samples=config.evaluation.min_cross_section_samples,
         ),
         evaluator=FactorEvaluator(
             artifacts,
+            return_config=config.returns,
             min_cross_section_samples=config.evaluation.min_cross_section_samples,
             min_daily_effective_stock_ratio=(
                 config.evaluation.min_daily_effective_stock_ratio
@@ -413,7 +425,11 @@ def run_mcts_live_multi(
         research_goal="MCTS multi-tree search for daily alpha factors on CSI300.",
         constraints=(),
     )
-    config_snapshot_ref = _config_snapshot_ref(artifacts)
+    config_snapshot_ref = artifacts.put_bytes(
+        config_snapshot.redacted_json.encode("utf-8"),
+        kind="config_snapshot",
+        media_type="application/json",
+    )
     objects.put_object("research_context", "live-mcts-context", base_context)
 
     mcts = MCTSController(

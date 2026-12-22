@@ -6,6 +6,7 @@ import importlib.util
 import math
 import multiprocessing
 from collections import defaultdict
+from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from typing import cast
@@ -22,7 +23,7 @@ from cosmosalpha.core import (
     to_json,
 )
 from cosmosalpha.data import DataSnapshot
-from cosmosalpha.evaluation import preprocess_feature_values
+from cosmosalpha.evaluation import forward_session_returns, preprocess_feature_values
 from cosmosalpha.factors import CalculationFrame, FactorCalculator, evaluate_factor_spec
 from cosmosalpha.modeling.config import (
     LightGBMIntegrationConfig,
@@ -42,6 +43,7 @@ from cosmosalpha.modeling.lightgbm import (
     _concat_prediction_segments,
     _evaluate_predictions,
     _fit_qlib_model,
+    _limit_labels_to_segments,
     _load_model_snapshot,
     _load_source_bundle,
     _required_market_fields,
@@ -216,22 +218,34 @@ def _run_lightgbm_monthly_integration(
     data_snapshot_ref = objects.put_object(
         "data_snapshot", snapshot.snapshot_id, snapshot
     )
-    required_fields = _required_market_fields(source.specs)
+    price_field = config.label.price_field
+    required_fields = _required_market_fields(source.specs, price_field=price_field)
     frame = FactorCalculator(artifacts).load_frame(snapshot, required_fields)
+    horizon = config.sampling.label_horizon_trading_days
+    entry_offset = int(price_field == "open")
     sampled_rows, sampled_dates = select_month_end_rows(
         frame.datetimes,
         start_date=config.segments.train.start_date,
         end_date=config.data.end_date,
-        horizon=config.sampling.label_horizon_trading_days,
+        horizon=horizon,
+        entry_offset=entry_offset,
     )
     if not sampled_rows:
         raise LightGBMIntegrationError("MONTHLY_SAMPLING_EMPTY")
     sample_positions = np.asarray(sampled_rows, dtype=np.int64)
-    raw_returns = forward_close_returns(
-        frame,
-        sample_positions,
-        horizon=config.sampling.label_horizon_trading_days,
+    raw_returns = forward_session_returns(
+        frame.fields[price_field],
+        datetimes=np.asarray(frame.datetimes),
+        instruments=np.asarray(frame.instruments),
+        holding_period=horizon,
+        price_field=price_field,
     )
+    raw_returns = _limit_labels_to_segments(
+        raw_returns,
+        frame.datetimes,
+        config.segments,
+        exit_offset=entry_offset + horizon,
+    )[sample_positions]
     sampled_datetimes = tuple(frame.datetimes[index] for index in sampled_rows)
     sampled_instruments = tuple(frame.instruments[index] for index in sampled_rows)
     features, feature_exclusions = _calculate_monthly_features(
@@ -394,13 +408,14 @@ def _run_lightgbm_monthly_integration(
 
 
 def select_month_end_rows(
-    datetimes: tuple[str, ...],
+    datetimes: Sequence[str],
     *,
     start_date: str,
     end_date: str,
     horizon: int,
+    entry_offset: int = 1,
 ) -> tuple[tuple[int, ...], tuple[str, ...]]:
-    """Return rows on the last available trading day of each eligible month."""
+    """Return month-end rows with enough sessions for the configured label."""
     date_to_rows: dict[str, list[int]] = defaultdict(list)
     for index, date_value in enumerate(datetimes):
         if start_date <= date_value <= end_date:
@@ -413,8 +428,7 @@ def select_month_end_rows(
         date_value
         for position, date_value in enumerate(calendar)
         if last_by_month[date_value[:7]] == date_value
-        and position + horizon < len(calendar)
-        and calendar[position + horizon] <= end_date
+        and position + entry_offset + horizon < len(calendar)
     )
     rows = tuple(
         index for date_value in eligible_dates for index in date_to_rows[date_value]

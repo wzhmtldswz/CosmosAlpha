@@ -21,6 +21,8 @@ from cosmosalpha.core.serialization import (
 )
 
 DEFAULT_EXPERIMENT_CONFIG_PATH = Path("configs/graph_experiment.toml")
+OPEN_RETURN_DEFINITION = "open_t2_over_open_t1"
+CLOSE_RETURN_DEFINITION = "close_t1_over_close_t"
 _CONFIG_SCHEMA_VERSION = "experiment-config/1.6"
 _CONFIG_SNAPSHOT_SCHEMA_VERSION = "config-snapshot/1.0"
 _REDACTED_VALUE = "<redacted>"
@@ -157,9 +159,9 @@ class UniverseConfig:
 class ReturnsConfig:
     """Forward return calculation configuration."""
 
-    single_factor: str
-    suspension_compression: str
-    horizon_days: int
+    single_factor: str = OPEN_RETURN_DEFINITION
+    suspension_compression: str = "none"
+    horizon_days: int = 1
 
     def __post_init__(self) -> None:
         """Validate return calculation configuration."""
@@ -169,6 +171,20 @@ class ReturnsConfig:
             "returns.suspension_compression",
         )
         _require_int(self.horizon_days, "returns.horizon_days", minimum=1)
+
+    def validate_for_calculation(self) -> None:
+        """Validate the return settings used for a new evaluation."""
+        if self.single_factor not in (OPEN_RETURN_DEFINITION, CLOSE_RETURN_DEFINITION):
+            raise CoreValidationError(
+                f"returns.single_factor must be {OPEN_RETURN_DEFINITION!r} "
+                f"or {CLOSE_RETURN_DEFINITION!r}"
+            )
+        if self.horizon_days != 1:
+            raise CoreValidationError("returns.horizon_days must be 1")
+        if self.suspension_compression not in ("none", "clip_10_percent"):
+            raise CoreValidationError(
+                "returns.suspension_compression must be 'none' or 'clip_10_percent'"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -676,6 +692,10 @@ def load_experiment_config_values(values: Mapping[str, object]) -> ExperimentCon
     normalized_values = dict(values)
     if normalized_values.get("schema_version") == "experiment-config/1.5":
         normalized_values["schema_version"] = _CONFIG_SCHEMA_VERSION
+    return_values = normalized_values.get("returns", {})
+    if isinstance(return_values, Mapping):
+        return_defaults = cast(dict[str, JsonValue], to_json_value(ReturnsConfig()))
+        normalized_values["returns"] = {**return_defaults, **return_values}
     normalized_values.setdefault("graph", None)
     normalized_values.setdefault("mcts", None)
     architecture_values = normalized_values.get("architecture")

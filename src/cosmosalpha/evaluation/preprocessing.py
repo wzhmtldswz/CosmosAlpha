@@ -19,16 +19,19 @@ from cosmosalpha.core import (
     ColumnarRecordsError,
     ColumnarTable,
     CoreValidationError,
+    ReturnsConfig,
     WarningInfo,
     decode_record_artifact_table,
     encode_columnar_columns,
 )
+from cosmosalpha.core.config import CLOSE_RETURN_DEFINITION
 from cosmosalpha.data import DataSnapshot
 
-FORWARD_RETURN_VERSION = "forward-return-calculator/1.0"
+FORWARD_RETURN_VERSION = "forward-return-calculator/2.1"
 FORWARD_RETURN_SCHEMA_VERSION = "forward-return-result/1.0"
+MIN_OPEN_PRICE = 1e-8
 GPLEARN_NEUTRALIZED_PROTOCOL_ID = "gplearn_neutralized_v1"
-GPLEARN_NEUTRALIZED_PROTOCOL_VERSION = "1.0.0"
+GPLEARN_NEUTRALIZED_PROTOCOL_VERSION = "2.0.0"
 FACTOR_VALUE_KIND = "factor_values"
 FORWARD_RETURN_KIND = "forward_returns"
 ARTIFACT_COLUMNAR_MEDIA_TYPE = COLUMNAR_RECORDS_MEDIA_TYPE
@@ -87,6 +90,7 @@ class EvaluationInputs:
     forward_returns: np.ndarray
     eligible: np.ndarray
     date_slices: Mapping[str, slice]
+    close_forward_returns: np.ndarray | None = None
 
 
 class EvaluationInputCache:
@@ -240,17 +244,20 @@ class ForwardReturnResult:
 
 
 class ForwardReturnCalculator:
-    """Calculate close-to-next-close forward returns from a data snapshot."""
+    """Calculate configured one-session returns for close-time signals."""
 
     def __init__(
         self,
         artifact_repository: ArtifactRepository,
         *,
-        compression_limit: float = 0.10,
+        config: ReturnsConfig | None = None,
+        include_close_diagnostic: bool = True,
     ) -> None:
         """Create a forward return calculator."""
         self._artifacts = artifact_repository
-        self._compression_limit = compression_limit
+        self._config = config if config is not None else ReturnsConfig()
+        self._config.validate_for_calculation()
+        self._include_close_diagnostic = include_close_diagnostic
         self._last_timing = ForwardReturnTiming(0.0, 0.0, 0.0, 0.0)
         self._cache: dict[tuple[str, str], ForwardReturnResult] = {}
         self._cache_lock = Lock()
@@ -299,39 +306,61 @@ class ForwardReturnCalculator:
             market_table,
             ReturnCalculationError,
         )
-        closes = _table_numeric_array(
+        use_close = self._config.single_factor == CLOSE_RETURN_DEFINITION
+        price_field = "close" if use_close else "open"
+        prices = _table_numeric_array(
             market_table,
-            "close",
+            price_field,
             ReturnCalculationError,
+        )
+        closes = (
+            _table_numeric_array(market_table, "close", ReturnCalculationError)
+            if self._include_close_diagnostic
+            and not use_close
+            and "close" in market_table.columns
+            else None
         )
         input_seconds = perf_counter() - phase_started_at
         phase_started_at = perf_counter()
-        returns = np.full(market_table.row_count, np.nan, dtype=float)
-        for indices in _group_indices(instruments):
-            returns[indices] = _forward_returns_for_group(
-                closes[indices],
-                compression_limit=self._compression_limit,
+        if use_close and self._config.suspension_compression == "clip_10_percent":
+            returns = np.full(prices.shape, np.nan, dtype=float)
+            for indices in _group_indices(instruments):
+                returns[indices] = _compressed_close_returns(prices[indices])
+        else:
+            returns = forward_session_returns(
+                prices,
+                datetimes=datetimes,
+                instruments=instruments,
+                holding_period=self._config.horizon_days,
+                price_field=price_field,
+            )
+        columns = {
+            "datetime": datetimes,
+            "forward_return": returns,
+            "instrument": instruments,
+        }
+        if closes is not None:
+            columns["close_forward_return"] = forward_session_returns(
+                closes,
+                datetimes=datetimes,
+                instruments=instruments,
+                holding_period=self._config.horizon_days,
+                price_field="close",
             )
         calculation_seconds = perf_counter() - phase_started_at
         phase_started_at = perf_counter()
         output_ref = self._artifacts.put_bytes(
-            encode_columnar_columns(
-                {
-                    "datetime": datetimes,
-                    "forward_return": returns,
-                    "instrument": instruments,
-                }
-            ),
+            encode_columnar_columns(columns),
             kind=FORWARD_RETURN_KIND,
             media_type=ARTIFACT_COLUMNAR_MEDIA_TYPE,
         )
         persistence_seconds = perf_counter() - phase_started_at
         valid_count = int(np.count_nonzero(np.isfinite(returns)))
         result = ForwardReturnResult(
-            return_definition="close_t1_over_close_t",
-            holding_period=1,
-            entry_time="close_t",
-            exit_time="close_t1",
+            return_definition=self._config.single_factor,
+            holding_period=self._config.horizon_days,
+            entry_time="close_t" if use_close else "open_t1",
+            exit_time="close_t1" if use_close else "open_t2",
             factor_timestamp="close_t",
             data_snapshot_id=data_snapshot.snapshot_id,
             return_values_ref=output_ref,
@@ -424,7 +453,6 @@ class GplearnNeutralizedPreprocessor:
             warning = self._preprocess_one_day(
                 indices=indices,
                 raw_factor=raw_factor,
-                forward_return=inputs.forward_returns,
                 industry=industry,
                 continuous=continuous,
                 eligible=inputs.eligible,
@@ -499,7 +527,6 @@ class GplearnNeutralizedPreprocessor:
         *,
         indices: slice,
         raw_factor: np.ndarray,
-        forward_return: np.ndarray,
         industry: np.ndarray,
         continuous: np.ndarray,
         eligible: np.ndarray,
@@ -509,7 +536,7 @@ class GplearnNeutralizedPreprocessor:
             raw_factor[indices],
             industry[indices],
             continuous[indices],
-            eligible[indices] & np.isfinite(forward_return[indices]),
+            eligible[indices],
             mad_multiplier=self._mad_multiplier,
             min_cross_section_samples=self._min_samples,
             neutralize=True,
@@ -677,7 +704,7 @@ def _preprocess_cross_section(
     arrays = _PreprocessedArrays.empty(raw_factor.size)
     base_keep = available & np.isfinite(raw_factor)
     if int(np.count_nonzero(base_keep)) < min_cross_section_samples:
-        return arrays, "not enough eligible factor/return pairs"
+        return arrays, "not enough eligible factor values"
 
     base_indices = np.flatnonzero(base_keep)
     factor_w = _mad_winsorize(raw_factor[base_indices], mad_multiplier)
@@ -742,26 +769,84 @@ def _preprocess_cross_section(
     return arrays, None
 
 
-def _forward_returns_for_group(
-    closes: np.ndarray, *, compression_limit: float
+def forward_open_returns(
+    opens: np.ndarray,
+    *,
+    datetimes: np.ndarray,
+    instruments: np.ndarray,
+    holding_period: int,
 ) -> np.ndarray:
-    output = np.full(closes.shape, np.nan, dtype=float)
-    for index, current in enumerate(closes[:-1]):
-        if not np.isfinite(current) or current <= 0:
-            continue
-        next_index = index + 1
-        while next_index < closes.size and not np.isfinite(closes[next_index]):
-            next_index += 1
-        if next_index >= closes.size:
-            continue
-        next_close = closes[next_index]
-        if not np.isfinite(next_close) or next_close <= 0:
-            continue
-        value = next_close / current - 1.0
-        if next_index > index + 1:
-            value = float(np.clip(value, -compression_limit, compression_limit))
-        output[index] = value
-    return output
+    """Calculate next-open returns on the common snapshot trading calendar."""
+    return forward_session_returns(
+        opens,
+        datetimes=datetimes,
+        instruments=instruments,
+        holding_period=holding_period,
+        price_field="open",
+    )
+
+
+def forward_session_returns(
+    prices: np.ndarray,
+    *,
+    datetimes: np.ndarray,
+    instruments: np.ndarray,
+    holding_period: int,
+    price_field: str,
+) -> np.ndarray:
+    """Calculate fixed-session returns on the common snapshot trading calendar.
+
+    Args:
+        prices: Prices indexed by trading date and instrument.
+        datetimes: Trading dates aligned to the prices.
+        instruments: Instrument codes aligned to the prices.
+        holding_period: Positive number of trading sessions from entry to exit.
+        price_field: Enter at the next open or the signal day's close.
+
+    Returns:
+        Returns indexed by signal date, with missing or invalid prices as NaN.
+
+    Raises:
+        ReturnCalculationError: If the price field or holding period is invalid.
+    """
+    if type(holding_period) is not int or holding_period < 1:
+        raise ReturnCalculationError("holding_period must be a positive integer")
+    if price_field not in ("open", "close"):
+        raise ReturnCalculationError("price_field must be 'open' or 'close'")
+    entry_offset = int(price_field == "open")
+    minimum_price = MIN_OPEN_PRICE if price_field == "open" else 0.0
+    calendar, date_positions = np.unique(datetimes, return_inverse=True)
+    exit_offset = entry_offset + holding_period
+    returns = np.full(prices.shape, np.nan, dtype=float)
+    for indices in _group_indices(instruments):
+        instrument_prices = np.full(calendar.size, np.nan, dtype=float)
+        instrument_prices[date_positions[indices]] = prices[indices]
+        signal_rows = indices[date_positions[indices] + exit_offset < calendar.size]
+        signal_dates = date_positions[signal_rows]
+        entries = instrument_prices[signal_dates + entry_offset]
+        exits = instrument_prices[signal_dates + exit_offset]
+        valid = (
+            np.isfinite(entries)
+            & np.isfinite(exits)
+            & (entries > minimum_price)
+            & (exits > minimum_price)
+        )
+        returns[signal_rows[valid]] = exits[valid] / entries[valid] - 1.0
+    return returns
+
+
+def _compressed_close_returns(closes: np.ndarray) -> np.ndarray:
+    """Calculate legacy close returns and clip jumps past missing quotes."""
+    returns = np.full(closes.shape, np.nan, dtype=float)
+    valid = np.flatnonzero(np.isfinite(closes))
+    entries, exits = valid[:-1], valid[1:]
+    positive = (closes[entries] > 0) & (closes[exits] > 0)
+    entries, exits = entries[positive], exits[positive]
+    values = closes[exits] / closes[entries] - 1.0
+    gaps = exits > entries + 1
+    values[gaps] = np.clip(values[gaps], -0.10, 0.10)
+    returns[entries] = values
+    return returns
 
 
 def _mad_winsorize(values: np.ndarray, multiplier: float) -> np.ndarray:
@@ -859,6 +944,11 @@ def _load_evaluation_inputs(
         error_type,
         missing_ok=True,
     )
+    close_forward_returns = (
+        _table_numeric_array(return_table, "close_forward_return", error_type)
+        if "close_forward_return" in return_table.columns
+        else None
+    )
     eligible = _table_true_array(mask_table, "eligible_mask")
     _make_read_only(datetimes, instruments, forward_returns, eligible)
     key = (
@@ -873,6 +963,7 @@ def _load_evaluation_inputs(
         forward_returns=forward_returns,
         eligible=eligible,
         date_slices=_date_slices(datetimes),
+        close_forward_returns=close_forward_returns,
     )
 
 

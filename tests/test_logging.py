@@ -150,7 +150,9 @@ def test_formal_cli_progress_and_spawned_branches(
     payload = json.loads(result.stdout)
     assert payload["architecture"] == architecture
     assert logs.count("Mining started") == logs.count("Mining completed") == 1
-    assert "Data preparation started" in logs and "Data ready stocks=8 dates=4" in logs
+    expected_dates = 5 if architecture == "graph" else 4
+    assert "Data preparation started" in logs
+    assert f"Data ready stocks=8 dates={expected_dates}" in logs
     assert "Hypothesis generation started" in logs
     assert "Factor evaluation completed" in logs and "rank_ic=" in logs
     assert "elapsed=" in logs and "run=progress" in logs

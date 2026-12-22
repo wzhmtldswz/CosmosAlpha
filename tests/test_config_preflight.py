@@ -73,6 +73,32 @@ def test_mining_examples_share_research_settings() -> None:
             assert values[section] == graph[section], (architecture, section)
 
 
+def test_omitted_returns_use_open_and_legacy_close_remains_usable(
+    tmp_path: Path,
+) -> None:
+    config = mock_config(tmp_path)
+    values = to_json_value(config)
+    assert isinstance(values, dict)
+    values.pop("returns")
+    assert load_experiment_config_values(values).returns.single_factor == (
+        "open_t2_over_open_t1"
+    )
+
+    values["returns"] = {
+        "single_factor": "close_t1_over_close_t",
+        "suspension_compression": "clip_10_percent",
+        "horizon_days": 1,
+    }
+    legacy = load_experiment_config_values(values)
+    assert legacy.returns.single_factor == "close_t1_over_close_t"
+    assert run_preflight(legacy, run_id="legacy").ready
+
+    invalid = replace(config, returns=replace(config.returns, single_factor="invalid"))
+    report = run_preflight(invalid, run_id="invalid")
+    assert not report.ready
+    assert [issue.code for issue in report.issues] == ["RETURN_CONVENTION_UNSUPPORTED"]
+
+
 @pytest.mark.parametrize(
     ("section", "name"),
     (

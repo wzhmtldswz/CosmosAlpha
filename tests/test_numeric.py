@@ -4,17 +4,22 @@ from __future__ import annotations
 
 import math
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 import pytest
 
 from cosmosalpha.core import (
+    ObjectRef,
+    ReturnsConfig,
     decode_record_artifact,
+    encode_columnar_records,
 )
 from cosmosalpha.factors import (
     CalculationFrame,
     FactorCalculationError,
+    FactorCalculator,
     evaluate_factor_spec,
 )
 from cosmosalpha.storage import LocalArtifactRepository
@@ -310,8 +315,20 @@ def test_trailing_operator_does_not_read_future_values() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("definition", "price_field", "entry_offset", "exit_offset", "times"),
+    (
+        ("open_t2_over_open_t1", "open", 1, 2, ("open_t1", "open_t2")),
+        ("close_t1_over_close_t", "close", 0, 1, ("close_t", "close_t1")),
+    ),
+)
 def test_forward_returns_align_by_instrument_and_leave_tail_missing(
     tmp_path: Path,
+    definition: str,
+    price_field: str,
+    entry_offset: int,
+    exit_offset: int,
+    times: tuple[str, str],
 ) -> None:
     from cosmosalpha.evaluation import ForwardReturnCalculator
     from cosmosalpha.pipeline.smoke import _build_smoke_snapshot
@@ -319,14 +336,99 @@ def test_forward_returns_align_by_instrument_and_leave_tail_missing(
     artifacts = LocalArtifactRepository(tmp_path)
     snapshot = _build_smoke_snapshot(artifacts)
     market = decode_record_artifact(artifacts.get_bytes(snapshot.market_data.data_ref))
-    result = ForwardReturnCalculator(artifacts).calculate(snapshot)
+    result = ForwardReturnCalculator(
+        artifacts, config=ReturnsConfig(single_factor=definition)
+    ).calculate(snapshot)
     records = decode_record_artifact(artifacts.get_bytes(result.return_values_ref))
     assert len(records) == len(market)
-    for index in range(16):
+    assert result.return_definition == definition
+    assert result.factor_timestamp == "close_t"
+    assert (result.entry_time, result.exit_time) == times
+    tail_count = 8 * exit_offset
+    for index in range(len(records) - tail_count):
         assert records[index]["forward_return"] == pytest.approx(
-            market[index + 8]["close"] / market[index]["close"] - 1.0
+            market[index + 8 * exit_offset][price_field]
+            / market[index + 8 * entry_offset][price_field]
+            - 1.0
         )
-    assert all(row["forward_return"] is None for row in records[-8:])
+    assert all(row["forward_return"] is None for row in records[-tail_count:])
+    if price_field == "open":
+        for index, row in enumerate(records[:-8]):
+            assert row["close_forward_return"] == pytest.approx(
+                market[index + 8]["close"] / market[index]["close"] - 1.0
+            )
+        assert all(row["close_forward_return"] is None for row in records[-8:])
+    else:
+        assert "close_forward_return" not in records[0]
+
+
+def test_single_factor_preprocessing_independent_of_future_quote_availability(
+    tmp_path: Path,
+) -> None:
+    from cosmosalpha.evaluation import (
+        ForwardReturnCalculator,
+        GplearnNeutralizedPreprocessor,
+    )
+    from cosmosalpha.pipeline.smoke import _build_smoke_snapshot
+
+    artifacts = LocalArtifactRepository(tmp_path)
+    snapshot = _build_smoke_snapshot(artifacts)
+    calculation = FactorCalculator(artifacts).calculate(
+        make_spec("mul(close, volume)", required_fields=("close", "volume")),
+        snapshot,
+        validation_report_ref=ObjectRef(
+            "validation_report", "fixed", "validation-report/1.0"
+        ),
+    )
+    returns = ForwardReturnCalculator(artifacts).calculate(snapshot)
+    records = decode_record_artifact(artifacts.get_bytes(returns.return_values_ref))
+    unavailable = artifacts.put_bytes(
+        encode_columnar_records(
+            tuple({**row, "forward_return": None} for row in records)
+        ),
+        kind=returns.return_values_ref.kind,
+        media_type=returns.return_values_ref.media_type,
+    )
+    processor = GplearnNeutralizedPreprocessor(artifacts, min_cross_section_samples=4)
+    before = processor.preprocess(calculation, returns, snapshot)
+    after = processor.preprocess(
+        calculation,
+        replace(
+            returns,
+            return_values_ref=unavailable,
+            valid_sample_count=0,
+            missing_sample_count=len(records),
+        ),
+        snapshot,
+    )
+    assert before.effective_sample_count > returns.valid_sample_count
+    assert before.evaluated_factor_values_ref == after.evaluated_factor_values_ref
+
+
+def test_forward_returns_skip_labels_with_missing_entry_or_exit_opens() -> None:
+    from cosmosalpha.evaluation import forward_open_returns
+
+    # Instrument B has no row on Jan 6, while A has a missing open on Jan 7.
+    returns = forward_open_returns(
+        np.array([90, 210, 100, 200, 110, np.nan, 220, 130, 225]),
+        datetimes=np.array(
+            ["2020-01-02"] * 2
+            + ["2020-01-03"] * 2
+            + ["2020-01-06"]
+            + ["2020-01-07"] * 2
+            + ["2020-01-08"] * 2
+        ),
+        instruments=np.array(["a", "b", "a", "b", "a", "a", "b", "a", "b"]),
+        holding_period=1,
+    )
+    np.testing.assert_allclose(returns, [0.1] + [np.nan] * 8)
+
+
+def test_legacy_close_compression_clips_only_returns_across_gaps() -> None:
+    from cosmosalpha.evaluation.preprocessing import _compressed_close_returns
+
+    returns = _compressed_close_returns(np.array([100.0, np.nan, 150.0, 120.0]))
+    np.testing.assert_allclose(returns, [0.1, np.nan, -0.2, np.nan])
 
 
 def test_neutralization_preserves_missing_industry_and_current_date_only() -> None:

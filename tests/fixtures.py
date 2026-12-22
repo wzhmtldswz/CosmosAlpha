@@ -53,8 +53,8 @@ MOCK_VALUES: dict[str, object] = {
         "new_stock_min_age_years": 1,
     },
     "returns": {
-        "single_factor": "close_t1_over_close_t",
-        "suspension_compression": "clip_10_percent",
+        "single_factor": "open_t2_over_open_t1",
+        "suspension_compression": "none",
         "horizon_days": 1,
     },
     "preprocessing": {
@@ -160,6 +160,7 @@ def graph_runtime_config(root: Path, threshold: float = 2.0) -> ExperimentConfig
     return replace(
         config,
         architecture=replace(config.architecture, name="graph"),
+        data=replace(config.data, end_date="2020-01-06"),
         graph=to_json_value(graph),
         evaluation=replace(config.evaluation, acceptance_threshold=threshold),
         factor_generation=replace(config.factor_generation, max_proposals=1),
