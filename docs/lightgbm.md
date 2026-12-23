@@ -156,8 +156,8 @@ returns deduct actual trading costs without subtracting a market benchmark.
 | `backtest.topk` | `50` | Target number of holdings, a positive integer. |
 | `backtest.n_drop` | `5` | Planned number of stocks to replace, a positive integer. Actual trades depend on candidates, holdings, and trading constraints. |
 | `backtest.hold_thresh` | `1` | Minimum holding period in daily trading steps, a positive integer. Does not change decision frequency. |
-| `backtest.only_tradable` | `false` | Whether to construct candidates only from tradable stocks. `false` still respects the trading engine's execution restrictions. |
-| `backtest.forbid_all_trade_at_limit` | `true` | Whether to prohibit both buy and sell trades at price limits, enforced by the Qlib strategy and exchange. |
+| `backtest.only_tradable` | `false` | When enabled, Qlib requires eligibility in both directions during candidate selection. Execution checks apply at either setting. |
+| `backtest.forbid_all_trade_at_limit` | `false` | When enabled, TopkDropout blocks both buy and sell orders at either price limit. |
 | `backtest.risk_degree` | `0.95` | Target fraction of capital invested, a finite float in `(0,1]`. |
 | `backtest.limit_threshold` | `0.095` | Opening return threshold relative to the preceding close, a float in `[0,1]`. Used outside opening mask coverage. |
 | `backtest.open_cost` | `0.0` | Buy-side cost rate, a nonnegative finite float. |
@@ -169,6 +169,15 @@ returns deduct actual trading costs without subtracting a market benchmark.
 | `backtest.method_sell` | `bottom` | Fixed, omitted from the public example: sell lower-signal stocks first. |
 | `backtest.method_buy` | `top` | Fixed, omitted from the public example: buy higher-signal stocks first. |
 | `backtest.deal_price` | `open` | Fixed, omitted from the public example. Trades require a valid opening quote. |
+
+Both model entry points apply directional limits by default. A limit-up open
+blocks buying, and a limit-down open blocks selling. Suspension or an invalid
+opening quote blocks both directions.
+
+With the published `qlib_mask_bin`, TopDrop reads `entry_tradable_mask` and
+`exit_tradable_mask` on the execution date. A zero blocks that side. The opening
+return threshold still applies and approximates price limits relative to the
+previous close. The published archive already includes both fields.
 
 Mask providers with `"rule": "open"` in `manifest.json` supply directional
 buy and sell eligibility within their declared universe and dates. Unknown

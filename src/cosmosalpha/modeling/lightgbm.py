@@ -1703,23 +1703,24 @@ def _run_qlib_backtest(
         if not codes:
             raise LightGBMIntegrationError("PORTFOLIO_BACKTEST_EMPTY_UNIVERSE")
 
-        mask_uri = Path(config.qlib.mask.provider_uri).expanduser()
-        opening_manifest = read_opening_mask_manifest(mask_uri)
-        opening_limits = None
-        if opening_manifest is not None:
+        mask_uri = os.path.expanduser(config.qlib.mask.provider_uri)
+        opening_manifest = read_opening_mask_manifest(Path(mask_uri))
+        mask_scope = opening_manifest or {}
+        start, end = test.start_date, test.end_date
+        if isinstance(mask_start := mask_scope.get("start"), str):
+            start = max(start, mask_start)
+        if isinstance(mask_end := mask_scope.get("end"), str):
+            end = min(end, mask_end)
+        mask_limits = None
+        if start <= end:
             mask_expressions = {
                 field.field_name: field.expression for field in config.qlib.mask.fields
             }
             try:
-                qlib.init(provider_uri=str(mask_uri), **qlib_settings)
-                start, end = test.start_date, test.end_date
-                if isinstance(mask_start := opening_manifest.get("start"), str):
-                    start = max(start, mask_start)
-                if isinstance(mask_end := opening_manifest.get("end"), str):
-                    end = min(end, mask_end)
+                qlib.init(provider_uri=mask_uri, **qlib_settings)
                 mask_codes = codes
-                mask_universe = opening_manifest.get("universe")
-                if start <= end and isinstance(mask_universe, str):
+                mask_universe = mask_scope.get("universe")
+                if isinstance(mask_universe, str):
                     coverage = D.list_instruments(
                         D.instruments(mask_universe),
                         start_time=start,
@@ -1729,7 +1730,7 @@ def _run_qlib_backtest(
                     mask_codes = {
                         code: coverage[code] for code in codes if code in coverage
                     }
-                if start <= end and mask_codes:
+                if mask_codes:
                     tradable = D.features(
                         mask_codes,
                         [
@@ -1740,8 +1741,12 @@ def _run_qlib_backtest(
                         end_time=end,
                         freq="day",
                     )
-                    opening_limits = ~tradable.eq(1).fillna(False)
-                    opening_limits.columns = ["limit_buy", "limit_sell"]
+                    mask_limits = (
+                        ~tradable.eq(1).fillna(False)
+                        if opening_manifest is not None
+                        else tradable.eq(0).fillna(False)
+                    )
+                    mask_limits.columns = ["limit_buy", "limit_sell"]
             finally:
                 qlib.init(provider_uri=market_uri, **qlib_settings)
 
@@ -1751,7 +1756,7 @@ def _run_qlib_backtest(
             """Require an executable opening quote for each daily trade."""
 
             def _update_limit(self, limit_threshold: float) -> None:
-                """Populate directional limits using information available at open."""
+                """Combine execution-day Mask flags with opening price limits."""
                 previous_close = self.quote_df[previous_close_field]
                 valid_reference = np.isfinite(previous_close) & (previous_close > 0)
                 opening_change = (
@@ -1767,8 +1772,14 @@ def _run_qlib_backtest(
                 self.quote_df["limit_sell"] = unknown | opening_change.le(
                     -limit_threshold
                 )
-                if opening_limits is not None:
-                    self.quote_df.update(opening_limits)
+                if mask_limits is not None:
+                    if opening_manifest is not None:
+                        self.quote_df.update(mask_limits)
+                    else:
+                        columns = mask_limits.columns
+                        self.quote_df[columns] = self.quote_df[columns] | (
+                            mask_limits.reindex(self.quote_df.index, fill_value=False)
+                        )
 
             def is_stock_tradable(
                 self,

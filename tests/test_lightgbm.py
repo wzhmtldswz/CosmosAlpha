@@ -6,6 +6,7 @@ import importlib
 import json
 import tomllib
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -14,6 +15,7 @@ import pytest
 import cosmosalpha.modeling.lightgbm as modeling
 from cosmosalpha.core import CoreValidationError, stable_sha256, to_json, to_json_value
 from cosmosalpha.data import FixedSampleMarketDataProvider, MarketDataRequest
+from cosmosalpha.data.qlib_mask import write_qlib_field
 from cosmosalpha.evaluation import forward_session_returns
 from cosmosalpha.modeling import (
     LIGHTGBM_MONTHLY_CONFIG_SCHEMA_VERSION,
@@ -106,6 +108,23 @@ def test_daily_example_and_omitted_cost_defaults_are_zero() -> None:
         assert checked.backtest.method_sell == "bottom"
         assert checked.backtest.method_buy == "top"
         assert checked.backtest.deal_price == "open"
+
+
+@pytest.mark.parametrize("override", [None, True], ids=["default", "explicit"])
+def test_daily_and_monthly_backtest_direction_setting(override: bool | None) -> None:
+    with Path("configs/lightgbm_integration.example.toml").open("rb") as config_file:
+        values = tomllib.load(config_file)
+    backtest = values["backtest"]
+    assert backtest.pop("forbid_all_trade_at_limit") is False
+    if override is not None:
+        backtest["forbid_all_trade_at_limit"] = override
+
+    daily = load_lightgbm_integration_config_values(values)
+    values["schema_version"] = LIGHTGBM_MONTHLY_CONFIG_SCHEMA_VERSION
+    monthly = load_lightgbm_monthly_integration_config_values(values)
+    for config in (daily, monthly):
+        assert config.backtest.forbid_all_trade_at_limit is bool(override)
+        assert not config.backtest.only_tradable
 
 
 def test_model_uses_in_window_labels_and_retains_final_validation_signal(
@@ -566,25 +585,27 @@ def test_daily_backtest_uses_opening_limits_and_passes_zero_costs(
         segments=replace(config.segments, test=DateSegmentConfig(start, end)),
     )
     trade_date = pd.Timestamp(start)
-    stocks = tuple(f"sh{600000 + index}" for index in range(6))
+    stocks = tuple(f"sh{600000 + index}" for index in range(7))
     index = pd.MultiIndex.from_product(
         [stocks, [trade_date]], names=("instrument", "datetime")
     )
-    if mask_scope != "legacy":
+    if mask_scope == "legacy":
+        manifest = {"schema_version": "tushare-mask-age-derived/1.0"}
+    else:
         manifest = {"rule": "open"}
         if mask_scope == "partial":
             manifest.update(universe="opening_scope", start=start, end=start)
-        (Path(config.qlib.mask.provider_uri) / "manifest.json").write_text(
-            json.dumps(manifest), encoding="utf-8"
-        )
+    (Path(config.qlib.mask.provider_uri) / "manifest.json").write_text(
+        json.dumps(manifest), encoding="utf-8"
+    )
     mask_rows = pd.DataFrame(
         {
-            "$entry_tradable_mask": [1, 0, 1, 1, np.nan, np.nan],
-            "$exit_tradable_mask": [1, 1, 1, 0, np.nan, np.nan],
+            "$entry_tradable_mask": [1, 0, 1, 1, np.nan, np.nan, 0],
+            "$exit_tradable_mask": [1, 1, 1, 0, np.nan, np.nan, 0],
         },
         index=index,
     )
-    coverage = {stocks[i]: [(trade_date, trade_date)] for i in (0, 1, 3, 4)}
+    coverage = {stocks[i]: [(trade_date, trade_date)] for i in (0, 1, 3, 4, 6)}
 
     def features(
         codes: list[str] | dict[str, object],
@@ -598,7 +619,7 @@ def test_daily_backtest_uses_opening_limits_and_passes_zero_costs(
         if mask_scope == "partial":
             assert codes == coverage and end_time == start
         else:
-            assert mask_scope == "full" and end_time == end
+            assert codes == list(stocks) and end_time == end
         return mask_rows.loc[list(codes), fields]
 
     monkeypatch.setattr(
@@ -649,10 +670,10 @@ def test_daily_backtest_uses_opening_limits_and_passes_zero_costs(
     exchange.buy_price = "$open"
     exchange.quote_df = pd.DataFrame(
         {
-            "$open": [np.nan, 10.1, 11.0, 9.0, 10.0, 10.0],
-            "$close": [10.0, 11.1, 10.0, 10.0, 10.0, 10.0],
-            "$change": [0.0, 0.11, 0.0, 0.0, 0.0, 0.0],
-            "Ref($close,1)": [10.0, 10.0, 10.0, 10.0, 10.0, np.nan],
+            "$open": [np.nan, 10.1, 11.0, 9.5, 10.0, 10.0, 10.0],
+            "$close": [10.0, 11.1, 10.0, 10.0, 10.0, 10.0, 10.0],
+            "$change": [0.0, 0.11, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "Ref($close,1)": [10.0, 10.0, 10.0, 10.0, 10.0, np.nan, 10.0],
         },
         index=index,
     )
@@ -669,9 +690,8 @@ def test_daily_backtest_uses_opening_limits_and_passes_zero_costs(
     assert not exchange.is_stock_tradable("sh600000", trade_date, trade_date)
     assert not exchange.check_stock_suspended("sh600000", trade_date, trade_date)
     assert exchange.get_close("sh600000", trade_date, trade_date) == 10.0
-    assert exchange.is_stock_tradable("sh600001", trade_date, trade_date, buy) == (
-        mask_scope == "legacy"
-    )
+    assert not exchange.is_stock_tradable("sh600001", trade_date, trade_date, buy)
+    assert exchange.is_stock_tradable("sh600001", trade_date, trade_date, sell)
     assert exchange.is_stock_tradable("sh600002", trade_date, trade_date, buy) == (
         mask_scope == "full"
     )
@@ -681,3 +701,87 @@ def test_daily_backtest_uses_opening_limits_and_passes_zero_costs(
         mask_scope == "legacy"
     )
     assert not exchange.is_stock_tradable("sh600005", trade_date, trade_date, buy)
+    assert not exchange.is_stock_tradable("sh600006", trade_date, trade_date)
+
+
+@pytest.mark.parametrize(
+    "forbid_both_sides", [False, True], ids=["default", "explicit"]
+)
+@pytest.mark.parametrize("use_legacy_mask", [False, True], ids=["threshold", "legacy"])
+def test_topdrop_executes_trades_in_allowed_opening_directions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    forbid_both_sides: bool,
+    use_legacy_mask: bool,
+) -> None:
+    qlib = pytest.importorskip("qlib")
+    pd = pytest.importorskip("pandas")
+    monkeypatch.setattr(qlib, "init", partial(qlib.init, kernels=1))
+
+    dates = pd.bdate_range("2020-01-01", periods=6).strftime("%Y-%m-%d").tolist()
+    first_trade, rotate = dates[3:5]
+    # Limit-up, limit-down, suspended, invalid, and normal opening quotes.
+    limit_move = 0.5 if use_legacy_mask else 1.0
+    opening_prices = (10.0 + limit_move, 10.0 - limit_move, np.nan, 0.0, 10.0)
+    cohort_size = len(opening_prices)
+    stocks = tuple(f"SH{600000 + i}" for i in range(2 * cohort_size))
+    held, candidates = stocks[:cohort_size], stocks[cohort_size:]
+
+    config = model_config(tmp_path)
+    backtest = replace(config.backtest, topk=cohort_size, n_drop=cohort_size)
+    if forbid_both_sides:
+        backtest = replace(backtest, forbid_all_trade_at_limit=True)
+    config = replace(
+        config,
+        backtest=backtest,
+        data=replace(config.data, end_date=rotate),
+        segments=replace(config.segments, test=DateSegmentConfig(first_trade, rotate)),
+    )
+    market = Path(config.qlib.market.provider_uri)
+    mask = Path(config.qlib.mask.provider_uri)
+    calendar = "\n".join(dates) + "\n"
+    for provider in (market, mask):
+        for name in ("day.txt", "day_future.txt"):
+            (provider / "calendars" / name).write_text(calendar, encoding="utf-8")
+    if use_legacy_mask:
+        (mask / "manifest.json").write_text(
+            json.dumps({"schema_version": "tushare-mask-age-derived/1.0"}),
+            encoding="utf-8",
+        )
+    (market / "instruments" / f"{config.universe.name}.txt").write_text(
+        "".join(f"{stock}\t{dates[0]}\t{dates[-1]}\n" for stock in stocks),
+        encoding="utf-8",
+    )
+    for stock, price in zip(stocks, opening_prices * 2, strict=True):
+        opens = np.full(len(dates), 10.0)
+        closes = opens.copy()
+        opens[4] = price
+        closes[4] = np.nan if np.isnan(price) else 10.2
+        write_qlib_field(market, stock, "open", 0, opens)
+        write_qlib_field(market, stock, "close", 0, closes)
+        write_qlib_field(market, stock, "factor", 0, np.ones(len(dates)))
+        write_qlib_field(market, stock, "volume", 0, np.full(len(dates), 1e6))
+        if use_legacy_mask:
+            entry = np.ones(len(dates))
+            exit_ = np.ones(len(dates))
+            entry[4] = price != 10.0 + limit_move
+            exit_[4] = price != 10.0 - limit_move
+            write_qlib_field(mask, stock, "entry_tradable_mask", 0, entry)
+            write_qlib_field(mask, stock, "exit_tradable_mask", 0, exit_)
+
+    signal = pd.Series(
+        [1.0] * cohort_size + [0.0] * (2 * cohort_size) + [1.0] * cohort_size,
+        index=pd.MultiIndex.from_product(
+            [pd.to_datetime(dates[2:4]), stocks],
+            names=("datetime", "instrument"),
+        ),
+    )
+    _, _, positions = modeling._run_qlib_backtest(config, signal)
+    positions = tuple(row for row in positions if "amount" in row)
+    before = {row["instrument"] for row in positions if row["datetime"] == first_trade}
+    after = {row["instrument"] for row in positions if row["datetime"] == rotate}
+    assert before == set(held)
+    assert before - after == ({held[4]} if forbid_both_sides else {held[0], held[4]})
+    assert after - before == (
+        {candidates[4]} if forbid_both_sides else {candidates[1], candidates[4]}
+    )
